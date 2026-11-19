@@ -442,3 +442,109 @@ func TestReviewPaused(t *testing.T) {
 		t.Errorf("review changes = %v", got)
 	}
 }
+
+// TestMaintainDrift holds a maintain begun at its 173 lbs target while the
+// average creeps up, on track each week but one: exactly 2 lbs over gets
+// only that week's progress check, past 2 lbs the review says so alone,
+// the next three weeks stay quiet, and the fourth says it again. Protein set by hand after the
+// first note saves a new state row, which doesn't move where maintain
+// began.
+func TestMaintainDrift(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	logged(t, s, "weighed", "log_weight", `{"weight":173,"unit":null,"date":null}`)
+	logged(t, s, "stats", "set_profile", stats175)
+	// The simulator's user is manual; a light cut first leaves that, and
+	// maintain the same day replaces it.
+	logged(t, s, "light cut", "set_state", stateCall("cut", `"light"`))
+	logged(t, s, "maintain", "set_state", stateCall("maintain", "null"))
+	one(t, s, "target 173", "set_goals", `{"goals":[{"metric":"weight","value":173,"unit":"lbs"}]}`, "")
+
+	for i, avg := range []float64{173, 173.3, 173.6, 173.9, 174.2, 174.5} {
+		weekOf(t, s, week(i+1), avg, 0)
+		if got := reviewOn(t, s, week(i+2)); got != "" {
+			t.Errorf("week %d review = %q", i+1, got)
+		}
+	}
+	// 175.0 is 2 lbs over, not past it, so only the jump is noted.
+	weekOf(t, s, week(7), 175, 0)
+	if got := reviewOn(t, s, week(8)); !strings.HasPrefix(got, "Progress check") || strings.Contains(got, "holding") {
+		t.Errorf("2 lbs over = %q", got)
+	}
+	weekOf(t, s, week(8), 175.3, 0)
+	want := `Your average weight last week was 175.3 lbs, 2.3 lbs above the 173 lbs you're holding. To get back to it, reply "light cut" ` +
+		"(about 0.5 lbs a week), or tell me a new target."
+	if got := reviewOn(t, s, week(9)); got != want {
+		t.Errorf("drifted = %q\nwant %q", got, want)
+	}
+	if got := reviewOn(t, s, week(9)); got != want {
+		t.Errorf("rerun = %q", got)
+	}
+	// Protein set now saves a state row starting at 175.3 lbs; maintain
+	// still began at 173.
+	s.Set(week(9))
+	one(t, s, "protein 180", "set_goals", `{"goals":[{"metric":"protein","value":180,"unit":"g"}]}`, "180")
+	if got := s.Rows(`SELECT count(*) FROM body_states`); fmt.Sprint(got) != "[2]" {
+		t.Fatalf("state rows = %v, want the protein to have saved a second", got)
+	}
+	one(t, s, "how am I doing", "get_plan", `{}`, "Latest weekly review, for the week of Oct 26: on track, and it noted the weight has drifted")
+	one(t, s, "how am I doing", "get_plan", `{}`, "maintain began at the target but the average has drifted 2.3 lbs above it; a light cut would bring it back")
+	for n := 9; n <= 11; n++ {
+		weekOf(t, s, week(n), 175.6, 0)
+		if got := reviewOn(t, s, week(n+1)); got != "" {
+			t.Errorf("week %d review = %q", n, got)
+		}
+	}
+	weekOf(t, s, week(12), 175.6, 0)
+	if got := reviewOn(t, s, week(13)); !strings.HasPrefix(got, "Your average weight last week was 175.6 lbs, 2.6 lbs above") {
+		t.Errorf("four weeks on = %q", got)
+	}
+	if got := s.Rows(`SELECT week_start::text FROM target_reviews WHERE drifted ORDER BY week_start`); fmt.Sprint(got) != "[2026-10-26 2026-11-23]" {
+		t.Errorf("drift notes = %v", got)
+	}
+	if got := s.Rows(`SELECT count(*) FROM target_changes WHERE reason = 'review'`); fmt.Sprint(got) != "[0]" {
+		t.Errorf("review changes = %v", got)
+	}
+}
+
+// TestMaintainDriftBelow checks a drop past 2 lbs in one week gets the
+// progress check and the drift note together, suggesting a lean bulk, and
+// a maintain begun away from its target gets no note.
+func TestMaintainDriftBelow(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	logged(t, s, "weighed", "log_weight", `{"weight":173,"unit":null,"date":null}`)
+	logged(t, s, "stats", "set_profile", stats175)
+	// The simulator's user is manual; a light cut first leaves that, and
+	// maintain the same day replaces it.
+	logged(t, s, "light cut", "set_state", stateCall("cut", `"light"`))
+	logged(t, s, "maintain", "set_state", stateCall("maintain", "null"))
+	one(t, s, "target 173", "set_goals", `{"goals":[{"metric":"weight","value":173,"unit":"lbs"}]}`, "")
+	for i, avg := range []float64{173, 172.7, 172.4, 172.1, 171.8} {
+		weekOf(t, s, week(i+1), avg, 0)
+	}
+	weekOf(t, s, week(6), 170.9, 0)
+	want := "Progress check: your average weight changed -0.9 lbs last week, against 0 lbs a week planned. One week can just be water, " +
+		`so no change yet. I'll look again next Monday. Your average weight last week was 170.9 lbs, 2.1 lbs below the 173 lbs you're holding. ` +
+		`To get back to it, reply "lean bulk" (about 0.2 lbs a week), or tell me a new target.`
+	if got := reviewOn(t, s, week(7)); got != want {
+		t.Errorf("below = %q\nwant %q", got, want)
+	}
+
+	// A target of 165 set while maintaining at 170.9 isn't one maintain
+	// began at, so nothing is said about it.
+	s.Set(week(7))
+	one(t, s, "target 165", "set_goals", `{"goals":[{"metric":"weight","value":165,"unit":"lbs"}]}`, "")
+	for n := 7; n <= 10; n++ {
+		weekOf(t, s, week(n), 170.9, 0)
+	}
+	if got := reviewOn(t, s, week(11)); got != "" {
+		t.Errorf("maintain away from the target = %q", got)
+	}
+	s.Set(week(11))
+	one(t, s, "how far", "get_plan", `{}`, "maintain won't move toward it, a cut or bulk would")
+}

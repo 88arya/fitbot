@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/88arya/fitbot/internal/db/store"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -74,7 +75,27 @@ func TestGoalOutlook(t *testing.T) {
 			model:   "holding at it on maintain",
 		},
 		{
-			name:  "maintain away from it",
+			name:  "maintain begun at it, within normal change",
+			o:     goalOutlook{state: stateMaintain, avg: 1720, target: 1700, start: 1705, hasStart: true},
+			model: "maintain began at the target and the average is within normal day-to-day change of it",
+		},
+		{
+			name:  "maintain begun at it, drifted above",
+			o:     goalOutlook{state: stateMaintain, avg: 1721, target: 1700, start: 1680, hasStart: true},
+			model: "maintain began at the target but the average has drifted 2.1 lbs above it; a light cut would bring it back",
+		},
+		{
+			name:  "maintain begun at it, drifted below",
+			o:     goalOutlook{state: stateMaintain, avg: 1675, target: 1700, start: 1700, hasStart: true},
+			model: "drifted 2.5 lbs below it; a lean bulk would bring it back",
+		},
+		{
+			name:  "maintain begun away from it",
+			o:     goalOutlook{state: stateMaintain, avg: 1750, target: 1700, start: 1750, hasStart: true},
+			model: "maintain won't move toward it",
+		},
+		{
+			name:  "maintain away from it, no start",
 			o:     goalOutlook{state: stateMaintain, avg: 1750, target: 1700},
 			model: "maintain won't move toward it",
 		},
@@ -98,5 +119,47 @@ func TestGoalOutlook(t *testing.T) {
 		if got := c.o.forModel(day); !strings.Contains(got, c.model) {
 			t.Errorf("%s: forModel\n got %q\nwant it to contain %q", c.name, got, c.model)
 		}
+	}
+}
+
+// TestRunStart checks the state's start reaches back over rows that only
+// changed the tier or protein, and stops at a different state.
+func TestRunStart(t *testing.T) {
+	d := func(day int) pgtype.Date {
+		return pgtype.Date{Time: time.Date(2026, 9, day, 0, 0, 0, 0, time.UTC), Valid: true}
+	}
+	states := []store.BodyState{
+		{State: stateCut, StartDate: d(1)},
+		{State: stateMaintain, StartDate: d(5)},
+		{State: stateMaintain, StartDate: d(9)},
+		{State: stateBulk, StartDate: d(12)},
+		{State: stateBulk, StartDate: d(15)},
+	}
+	for _, c := range []struct{ day, want int }{{1, 1}, {4, 1}, {5, 5}, {10, 5}, {11, 5}, {12, 12}, {20, 12}} {
+		if got := runStart(states, d(c.day)); !got.Time.Equal(d(c.want).Time) {
+			t.Errorf("Sep %d: start %s, want Sep %d", c.day, got.Time.Format(time.DateOnly), c.want)
+		}
+	}
+	if got := runStart(nil, d(1)); got.Valid {
+		t.Errorf("no states: %v", got)
+	}
+}
+
+// TestDriftText checks the drift note's wording both ways, and without a
+// cut for a user who shouldn't cut.
+func TestDriftText(t *testing.T) {
+	above := goalOutlook{state: stateMaintain, avg: 1754, target: 1730}
+	if got, want := driftText(above, true), `Your average weight last week was 175.4 lbs, 2.4 lbs above the 173 lbs you're holding. `+
+		`To get back to it, reply "light cut" (about 0.5 lbs a week), or tell me a new target.`; got != want {
+		t.Errorf("above = %q", got)
+	}
+	if got, want := driftText(above, false), "Your average weight last week was 175.4 lbs, 2.4 lbs above the 173 lbs you're holding. "+
+		"Tell me if you'd like a new target."; got != want {
+		t.Errorf("no cut = %q", got)
+	}
+	below := goalOutlook{state: stateMaintain, avg: 1700, target: 1730}
+	if got := driftText(below, false); !strings.HasSuffix(got, `3 lbs below the 173 lbs you're holding. To get back to it, reply "lean bulk" `+
+		`(about 0.2 lbs a week), or tell me a new target.`) {
+		t.Errorf("below = %q", got)
 	}
 }

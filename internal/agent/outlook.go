@@ -25,6 +25,12 @@ const (
 	// holdBand is how close to the target, in tenths of a pound, a user on
 	// maintain counts as at it.
 	holdBand = 10
+	// driftBand is how far from the target, in tenths of a pound, a maintain
+	// that began at it can go before the review says so: wider than
+	// holdBand, so day-to-day water doesn't flip it back and forth.
+	driftBand = 20
+	// driftQuietWeeks is how many weeks apart drift notes are at least.
+	driftQuietWeeks = 4
 )
 
 // goalOutlook is the numbers behind the outlook. Weights and rates are in
@@ -36,8 +42,9 @@ type goalOutlook struct {
 	// outlookWeeks weeks, if hasActual.
 	planned, actual    int
 	hasPlan, hasActual bool
-	// start is the first weight from the week before the state began, if
-	// hasStart, which tells a target passed from one set on the wrong side.
+	// start is the weight when the state began, if hasStart, which tells a
+	// target passed from one set on the wrong side, and a maintain that
+	// began at the target from one that began away from it.
 	start    int
 	hasStart bool
 }
@@ -58,11 +65,7 @@ func loadOutlook(ctx context.Context, q *store.Queries, userID int64, day pgtype
 		return goalOutlook{}, false, nil
 	}
 	o := goalOutlook{state: row.State, avg: t.avg, target: t.target}
-	first, err := q.FirstWeightSince(ctx, store.FirstWeightSinceParams{UserID: userID, First: addDays(row.StartDate, 1-weightWeek)})
-	switch {
-	case err == nil:
-		o.start, o.hasStart = tenths(int(first.Grams)), true
-	case !errors.Is(err, pgx.ErrNoRows):
+	if o.start, o.hasStart, err = stateStart(ctx, q, userID, runStart(states, day)); err != nil {
 		return goalOutlook{}, false, err
 	}
 	if delta, ok := dailyDelta(row); ok && !isManual(row) {
@@ -77,6 +80,45 @@ func loadOutlook(ctx context.Context, q *store.Queries, userID int64, day pgtype
 		o.hasActual = true
 	}
 	return o, true, nil
+}
+
+// runStart is the day the state in force on day began: the earliest of the
+// consecutive rows with that state, since a new tier or protein set by hand
+// saves a new row without starting the state over.
+func runStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
+	row, ok := stateRowOn(states, day)
+	if !ok {
+		return pgtype.Date{}
+	}
+	start := row.StartDate
+	for i := len(states) - 1; i >= 0; i-- {
+		s := states[i]
+		if s.StartDate.Time.After(row.StartDate.Time) {
+			continue
+		}
+		if s.State != row.State {
+			break
+		}
+		start = s.StartDate
+	}
+	return start
+}
+
+// stateStart is the weight when a state began on start: the 7-day average
+// then, or with no weigh-in that week, the first weigh-in after it.
+func stateStart(ctx context.Context, q *store.Queries, userID int64, start pgtype.Date) (int, bool, error) {
+	t, err := loadWeightTrend(ctx, q, userID, start)
+	if err != nil || t.days > 0 {
+		return t.avg, t.days > 0, err
+	}
+	first, err := q.FirstWeightSince(ctx, store.FirstWeightSinceParams{UserID: userID, First: start})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return tenths(int(first.Grams)), true, nil
 }
 
 // past reports whether the average is at or past the target in the
@@ -98,6 +140,18 @@ func (o goalOutlook) reached() bool {
 		return abs(o.avg-o.target) <= holdBand
 	}
 	return o.past() && (o.avg == o.target || o.started())
+}
+
+// heldAt reports whether a maintain began at the target, within driftBand,
+// so it is holding the target rather than a weight away from it.
+func (o goalOutlook) heldAt() bool {
+	return o.state == stateMaintain && o.hasStart && abs(o.start-o.target) <= driftBand
+}
+
+// drifted reports whether a maintain that began at the target has moved
+// more than driftBand from it.
+func (o goalOutlook) drifted() bool {
+	return o.heldAt() && abs(o.avg-o.target) > driftBand
 }
 
 // away reports whether the state moves weight away from the target: it
@@ -192,6 +246,15 @@ func (o goalOutlook) forModel(day pgtype.Date) string {
 		return s + fmt.Sprintf("; the target is %s the average, so the %s moves away from it", aboveBelow(o.target-o.avg), o.state)
 	case o.state == stateMaintain && o.reached():
 		return s + "; holding at it on maintain"
+	case o.drifted():
+		fix := "a light cut"
+		if o.avg < o.target {
+			fix = "a lean bulk"
+		}
+		return s + fmt.Sprintf("; maintain began at the target but the average has drifted %s %s it; %s would bring it back",
+			lbs(abs(o.avg-o.target)), aboveBelow(o.avg-o.target), fix)
+	case o.heldAt():
+		return s + "; maintain began at the target and the average is within normal day-to-day change of it"
 	case o.state == stateMaintain:
 		return s + "; maintain won't move toward it, a cut or bulk would"
 	case o.past():

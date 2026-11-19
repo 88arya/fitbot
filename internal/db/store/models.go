@@ -233,6 +233,7 @@ type TargetReview struct {
 	Body      string             `json:"body"`
 	ChangeID  pgtype.Int8        `json:"change_id"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	Drifted   bool               `json:"drifted"`
 }
 
 type TrainingSchedule struct {

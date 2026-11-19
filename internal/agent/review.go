@@ -246,8 +246,49 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 		body = fmt.Sprintf("%s. That's two weeks off pace, so I %s your calories by %s, from %s to %s. New targets: %s.",
 			moved, verb, commas(step), commas(int(last.Calories)), commas(int(res.change.Calories)), targetLine(res.change))
 	}
-	if err := q.InsertTargetReview(ctx, store.InsertTargetReviewParams{UserID: user.ID, WeekStart: week, Outcome: v.outcome, Body: body, ChangeID: changeID}); err != nil {
+	// A maintain that began at the target and has drifted from it gets a
+	// note, at most every driftQuietWeeks, suggesting how to get back. Code
+	// never switches the state itself, and a week that changed calories
+	// already says enough.
+	drifted := false
+	if hasOutlook && recent.days >= reviewWeighIns && o.drifted() && v.outcome != "changed" {
+		noted, err := q.DriftedSince(ctx, store.DriftedSinceParams{UserID: user.ID, Since: addDays(week, -7*(driftQuietWeeks-1))})
+		if err != nil {
+			return "", err
+		}
+		if !noted {
+			grams := int(math.Round(float64(recent.avg) * gramsPerPound / 10))
+			note := driftText(o, cutRefusal(user, today, grams) == "")
+			drifted = true
+			if body == "" {
+				body = note
+			} else {
+				body += " " + note
+			}
+		}
+	}
+	if err := q.InsertTargetReview(ctx, store.InsertTargetReviewParams{UserID: user.ID, WeekStart: week, Outcome: v.outcome, Body: body,
+		ChangeID: changeID, Drifted: drifted}); err != nil {
 		return "", err
 	}
 	return body, nil
+}
+
+// driftText is the note for a maintain that drifted from its target, like
+// "Your average weight last week was 175.4 lbs, 2.4 lbs above the 173 lbs
+// you're holding. To get back to it, reply "light cut" (about 0.5 lbs a
+// week), or tell me a new target." canCut is false for a user who
+// shouldn't cut, who is only asked about the target.
+func driftText(o goalOutlook, canCut bool) string {
+	off := o.avg - o.target
+	s := fmt.Sprintf("Your average weight last week was %s, %s %s the %s you're holding.", lbs(o.avg), lbs(abs(off)), aboveBelow(off), lbs(o.target))
+	state, tier := stateBulk, "lean"
+	if off > 0 {
+		if !canCut {
+			return s + " Tell me if you'd like a new target."
+		}
+		state, tier = stateCut, "light"
+	}
+	return s + fmt.Sprintf(" To get back to it, reply %q (about %s a week), or tell me a new target.",
+		planName(state, pgtype.Text{String: tier, Valid: true}), lbs(weeklyTenths(abs(tierDeltas[tier]))))
 }

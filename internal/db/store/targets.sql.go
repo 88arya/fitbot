@@ -25,6 +25,25 @@ func (q *Queries) DeleteTargetChange(ctx context.Context, arg DeleteTargetChange
 	return err
 }
 
+const driftedSince = `-- name: DriftedSince :one
+SELECT EXISTS (
+    SELECT 1 FROM target_reviews WHERE user_id = $1 AND drifted AND week_start >= $2
+)
+`
+
+type DriftedSinceParams struct {
+	UserID int64       `json:"user_id"`
+	Since  pgtype.Date `json:"since"`
+}
+
+// Whether a review from the week starting on since or later noted a drift.
+func (q *Queries) DriftedSince(ctx context.Context, arg DriftedSinceParams) (bool, error) {
+	row := q.db.QueryRow(ctx, driftedSince, arg.UserID, arg.Since)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const firstTargetChangeSince = `-- name: FirstTargetChangeSince :one
 SELECT id, user_id, local_date, reason, detail, state, tier, calorie_delta, bmr, tdee, adjustment, calories, protein, carbs, fat, weight_grams, created_at FROM target_changes WHERE user_id = $1 AND local_date >= $2 ORDER BY id LIMIT 1
 `
@@ -128,8 +147,8 @@ func (q *Queries) InsertTargetChange(ctx context.Context, arg InsertTargetChange
 }
 
 const insertTargetReview = `-- name: InsertTargetReview :exec
-INSERT INTO target_reviews (user_id, week_start, outcome, body, change_id)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO target_reviews (user_id, week_start, outcome, body, change_id, drifted)
+VALUES ($1, $2, $3, $4, $5, $6)
 `
 
 type InsertTargetReviewParams struct {
@@ -138,6 +157,7 @@ type InsertTargetReviewParams struct {
 	Outcome   string      `json:"outcome"`
 	Body      string      `json:"body"`
 	ChangeID  pgtype.Int8 `json:"change_id"`
+	Drifted   bool        `json:"drifted"`
 }
 
 func (q *Queries) InsertTargetReview(ctx context.Context, arg InsertTargetReviewParams) error {
@@ -147,6 +167,7 @@ func (q *Queries) InsertTargetReview(ctx context.Context, arg InsertTargetReview
 		arg.Outcome,
 		arg.Body,
 		arg.ChangeID,
+		arg.Drifted,
 	)
 	return err
 }
@@ -181,7 +202,7 @@ func (q *Queries) LatestTargetChange(ctx context.Context, userID int64) (TargetC
 }
 
 const latestTargetReview = `-- name: LatestTargetReview :one
-SELECT user_id, week_start, outcome, body, change_id, created_at FROM target_reviews WHERE user_id = $1 ORDER BY week_start DESC LIMIT 1
+SELECT user_id, week_start, outcome, body, change_id, created_at, drifted FROM target_reviews WHERE user_id = $1 ORDER BY week_start DESC LIMIT 1
 `
 
 func (q *Queries) LatestTargetReview(ctx context.Context, userID int64) (TargetReview, error) {
@@ -194,6 +215,7 @@ func (q *Queries) LatestTargetReview(ctx context.Context, userID int64) (TargetR
 		&i.Body,
 		&i.ChangeID,
 		&i.CreatedAt,
+		&i.Drifted,
 	)
 	return i, err
 }
@@ -247,7 +269,7 @@ func (q *Queries) RecentTargetChanges(ctx context.Context, arg RecentTargetChang
 }
 
 const targetReview = `-- name: TargetReview :one
-SELECT user_id, week_start, outcome, body, change_id, created_at FROM target_reviews WHERE user_id = $1 AND week_start = $2
+SELECT user_id, week_start, outcome, body, change_id, created_at, drifted FROM target_reviews WHERE user_id = $1 AND week_start = $2
 `
 
 type TargetReviewParams struct {
@@ -265,6 +287,7 @@ func (q *Queries) TargetReview(ctx context.Context, arg TargetReviewParams) (Tar
 		&i.Body,
 		&i.ChangeID,
 		&i.CreatedAt,
+		&i.Drifted,
 	)
 	return i, err
 }

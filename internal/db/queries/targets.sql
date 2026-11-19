@@ -26,5 +26,11 @@ SELECT * FROM target_reviews WHERE user_id = @user_id AND week_start = @week_sta
 SELECT * FROM target_reviews WHERE user_id = @user_id ORDER BY week_start DESC LIMIT 1;
 
 -- name: InsertTargetReview :exec
-INSERT INTO target_reviews (user_id, week_start, outcome, body, change_id)
-VALUES (@user_id, @week_start, @outcome, @body, sqlc.narg(change_id));
+INSERT INTO target_reviews (user_id, week_start, outcome, body, change_id, drifted)
+VALUES (@user_id, @week_start, @outcome, @body, sqlc.narg(change_id), @drifted);
+
+-- name: DriftedSince :one
+-- Whether a review from the week starting on since or later noted a drift.
+SELECT EXISTS (
+    SELECT 1 FROM target_reviews WHERE user_id = @user_id AND drifted AND week_start >= @since
+);

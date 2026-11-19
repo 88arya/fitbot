@@ -573,7 +573,11 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 	review, err := q.LatestTargetReview(ctx, user.ID)
 	switch {
 	case err == nil:
-		fmt.Fprintf(&b, " Latest weekly review, for the week of %s: %s.", shortDate(review.WeekStart), strings.ReplaceAll(review.Outcome, "_", " "))
+		drift := ""
+		if review.Drifted {
+			drift = ", and it noted the weight has drifted from the target maintain began at"
+		}
+		fmt.Fprintf(&b, " Latest weekly review, for the week of %s: %s%s.", shortDate(review.WeekStart), strings.ReplaceAll(review.Outcome, "_", " "), drift)
 	case !errors.Is(err, pgx.ErrNoRows):
 		return "", err
 	}
