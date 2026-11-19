@@ -456,10 +456,8 @@ func TestMaintainDrift(t *testing.T) {
 	s := sim.New(t, week1)
 	logged(t, s, "weighed", "log_weight", `{"weight":173,"unit":null,"date":null}`)
 	logged(t, s, "stats", "set_profile", stats175)
-	// The simulator's user is manual; a light cut first leaves that, and
-	// maintain the same day replaces it.
-	logged(t, s, "light cut", "set_state", stateCall("cut", `"light"`))
-	logged(t, s, "maintain", "set_state", stateCall("maintain", "null"))
+	// The simulator's user is manual; auto leaves that.
+	logged(t, s, "maintain", "set_state", stateCall("maintain", `"auto"`))
 	one(t, s, "target 173", "set_goals", `{"goals":[{"metric":"weight","value":173,"unit":"lbs"}]}`, "")
 
 	for i, avg := range []float64{173, 173.3, 173.6, 173.9, 174.2, 174.5} {
@@ -519,10 +517,8 @@ func TestMaintainDriftBelow(t *testing.T) {
 	s := sim.New(t, week1)
 	logged(t, s, "weighed", "log_weight", `{"weight":173,"unit":null,"date":null}`)
 	logged(t, s, "stats", "set_profile", stats175)
-	// The simulator's user is manual; a light cut first leaves that, and
-	// maintain the same day replaces it.
-	logged(t, s, "light cut", "set_state", stateCall("cut", `"light"`))
-	logged(t, s, "maintain", "set_state", stateCall("maintain", "null"))
+	// The simulator's user is manual; auto leaves that.
+	logged(t, s, "maintain", "set_state", stateCall("maintain", `"auto"`))
 	one(t, s, "target 173", "set_goals", `{"goals":[{"metric":"weight","value":173,"unit":"lbs"}]}`, "")
 	for i, avg := range []float64{173, 172.7, 172.4, 172.1, 171.8} {
 		weekOf(t, s, week(i+1), avg, 0)
@@ -547,4 +543,65 @@ func TestMaintainDriftBelow(t *testing.T) {
 	}
 	s.Set(week(11))
 	one(t, s, "how far", "get_plan", `{}`, "maintain won't move toward it, a cut or bulk would")
+}
+
+// TestManualMaintain checks a manual user can ask for worked-out maintain
+// targets with tier auto: null keeps manual, auto works them out and undo
+// puts the hand-set goal back, auto on a plan changes nothing, and a cut
+// with auto asks the pace.
+func TestManualMaintain(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	day := func(d int) time.Time { return time.Date(2026, 10, d, 12, 0, 0, 0, loc) }
+	s := sim.New(t, day(5))
+	one(t, s, "2000", "set_goals", `{"goals":[{"metric":"calories","value":2000,"unit":null}]}`, "saved")
+	logged(t, s, "weighed", "log_weight", `{"weight":175,"unit":null,"date":null}`)
+	logged(t, s, "stats", "set_profile", stats175)
+
+	if got := logged(t, s, "maintaining", "set_state", stateCall("maintain", "null")); len(got) != 1 || strings.Contains(got[0], "Targets:") {
+		t.Errorf("maintain on manual = %q", got)
+	}
+	if got := goalRows(s, "2026-10-05"); !strings.Contains(got, "calories | 2000") {
+		t.Errorf("goals after maintain on manual = %s", got)
+	}
+	s.Set(day(6))
+	one(t, s, "maintaining", "set_state", stateCall("maintain", "null"), "the state is already maintain")
+	if got := logged(t, s, "auto", "set_state", stateCall("maintain", `"auto"`)); len(got) != 1 || !strings.Contains(got[0], "Targets: 2,730 cal") {
+		t.Errorf("maintain auto = %q", got)
+	}
+	if got := goalRows(s, "2026-10-06"); !strings.Contains(got, "calories | 2730") {
+		t.Errorf("goals after auto = %s", got)
+	}
+	if got := s.Rows(`SELECT tier IS NULL, calorie_delta FROM body_states ORDER BY start_date DESC LIMIT 1`); fmt.Sprint(got) != "[true | 0]" {
+		t.Errorf("state row = %v", got)
+	}
+	one(t, s, "plan", "get_plan", `{}`, "Plan: maintain since Oct 6")
+	one(t, s, "auto again", "set_state", stateCall("maintain", `"auto"`), "the state is already maintain")
+	one(t, s, "auto with a rate", "set_state", `{"state":"maintain","tier":"auto","daily_calories":300,"weekly_rate":null,"rate_unit":null}`,
+		"error: give a tier or a custom rate")
+
+	if got := s.Text("undo"); !strings.HasPrefix(got, "Undid") {
+		t.Errorf("undo = %q", got)
+	}
+	if got := goalRows(s, "2026-10-06"); !strings.Contains(got, "calories | 2000") {
+		t.Errorf("goals after undo = %s", got)
+	}
+	if got := s.Rows(`SELECT count(*) FROM target_changes`); fmt.Sprint(got) != "[0]" {
+		t.Errorf("target changes after undo = %v", got)
+	}
+
+	// A cut with auto leaves manual but has no pace yet, so setup asks it.
+	s.Script(sim.Call("set_state", stateCall("cut", `"auto"`)), sim.Say("Got it."))
+	if got := s.Text("work out a cut for me"); !strings.HasPrefix(got, "Got it. How fast? Light (-250 cal a day") {
+		t.Errorf("cut auto = %q", got)
+	}
+}
+
+// TestManualMaintainNoStats checks auto with no weigh-in asks for one.
+func TestManualMaintainNoStats(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	s := sim.New(t, time.Date(2026, 10, 5, 12, 0, 0, 0, loc))
+	s.Script(sim.Call("set_state", stateCall("maintain", `"auto"`)), sim.Say("Got it."))
+	if got := s.Text("work out my maintenance"); got != "Got it. What do you weigh right now?" {
+		t.Errorf("reply = %q", got)
+	}
 }

@@ -55,6 +55,12 @@ func stateRate(args stateArgs, old store.BodyState, hasOld bool) (pgtype.Text, p
 	if custom && args.Tier != nil {
 		return tier, delta, "give a tier or a custom rate, not both"
 	}
+	// auto is never stored: it only leaves manual, so code works out targets
+	// again, like null for anyone not on manual.
+	auto := args.Tier != nil && *args.Tier == tierAuto
+	if auto {
+		args.Tier = nil
+	}
 	switch {
 	case custom:
 		if args.State == stateMaintain {
@@ -89,9 +95,9 @@ func stateRate(args stateArgs, old store.BodyState, hasOld bool) (pgtype.Text, p
 			return tier, delta, fmt.Sprintf("%q isn't a tier for %s: a cut is light, moderate, aggressive, or extreme, and a bulk is lean, standard, or dirty", *args.Tier, args.State)
 		}
 		return pgtype.Text{String: *args.Tier, Valid: true}, pgtype.Int4{Int32: int32(d), Valid: true}, ""
-	case hasOld && isManual(old):
+	case hasOld && isManual(old) && !auto:
 		return old.Tier, delta, ""
-	case hasOld && old.State == args.State:
+	case hasOld && old.State == args.State && !isManual(old):
 		return old.Tier, old.CalorieDelta, ""
 	case args.State == stateMaintain:
 		return tier, pgtype.Int4{Valid: true}, ""
@@ -316,8 +322,8 @@ func (a *Agent) stateSection(ctx context.Context, user store.User) (string, erro
 		"alternative it gives. Height, age, sex, and activity are saved with set_profile, and targets follow. If the user " +
 		"mentions pregnancy, an eating disorder, or a medical condition, don't change their targets and suggest they ask a " +
 		"doctor. Tier manual means the user sets their own goals: never suggest or change a calorie goal for them unless they " +
-		"ask. Answer \"am I on track\", \"how much should I have lost\", \"when will I reach my goal weight\", and \"why did my " +
-		"target change\" from get_plan, and \"how " +
-		"much is left\" or \"how much for dinner\" from get_day.\n")
+		"ask; if they ask for worked-out targets, tier auto leaves manual (enough on maintain; a cut or bulk then needs a " +
+		"pace). Answer \"am I on track\", \"how much should I have lost\", \"when will I reach my goal weight\", and \"why " +
+		"did my target change\" from get_plan, and \"how much is left\" or \"how much for dinner\" from get_day.\n")
 	return b.String(), nil
 }

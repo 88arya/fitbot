@@ -23,6 +23,8 @@ import (
 
 const (
 	tierManual = "manual"
+	// tierAuto is a set_state input that leaves manual; it is never stored.
+	tierAuto   = "auto"
 	tierCustom = "custom"
 	// maxDailyDelta is the most calories a day from maintenance, either way:
 	// 7,000 a week.
@@ -55,7 +57,7 @@ var tierDeltas = map[string]int{
 }
 
 // tierNames are the values set_state takes, for its schema.
-var tierNames = []any{"light", "moderate", "aggressive", "extreme", "lean", "standard", "dirty", tierManual, nil}
+var tierNames = []any{"light", "moderate", "aggressive", "extreme", "lean", "standard", "dirty", tierManual, tierAuto, nil}
 
 var activityFactors = map[string]float64{
 	"sedentary": 1.2, "light": 1.375, "moderate": 1.55, "active": 1.725, "very_active": 1.9,
@@ -533,7 +535,7 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 	}
 	if isManual(row) {
 		return strings.TrimSpace("The user sets their own goals (the manual tier), so there are no worked-out targets or weekly reviews. " +
-			"Offer to work them out if they ask, with set_state and a rate. " + outlook), nil
+			"Offer to work them out if they ask: set_state with a tier or custom rate for a cut or bulk, or tier auto for maintain. " + outlook), nil
 	}
 	delta, ok := dailyDelta(row)
 	if !ok {

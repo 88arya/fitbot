@@ -100,7 +100,8 @@ var tools = []tool{
 				"state": map[string]any{"type": "string", "enum": bodyStates},
 				"tier": map[string]any{"type": []string{"string", "null"}, "enum": tierNames,
 					"description": "Cut: light, moderate, aggressive, or extreme. Bulk: lean, standard, or dirty. manual means the user " +
-						"sets their own goals, for any state. null keeps the current rate, or leaves it to be asked."},
+						"sets their own goals, for any state. auto leaves manual so code works out targets again: enough on maintain; " +
+						"on a cut or bulk the pace is then asked. null keeps the current rate (and keeps manual), or leaves it to be asked."},
 				"daily_calories": map[string]any{"type": []string{"number", "null"},
 					"description": "A custom daily deficit or surplus the user named, positive either way, like 400. null otherwise."},
 				"weekly_rate": map[string]any{"type": []string{"number", "null"},
