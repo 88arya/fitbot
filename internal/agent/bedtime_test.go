@@ -169,3 +169,40 @@ func TestBedtimeReminder(t *testing.T) {
 		t.Errorf("wake = bedtime: %s", got)
 	}
 }
+
+// TestBedtimeReminderReply checks "done" after the bedtime reminder, which
+// asks nothing, answers the supplement reminder before it.
+func TestBedtimeReminderReply(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	at := func(h, m int) time.Time { return time.Date(2026, 11, 3, h, m, 0, 0, loc) }
+	s := sim.New(t, at(6, 0))
+	if _, err := s.Pool.Exec(s.Ctx, `UPDATE users SET wake_time = '06:00', bedtime = '23:00' WHERE id = $1`, s.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool.Exec(s.Ctx, `UPDATE goals SET value = 480 WHERE user_id = $1 AND metric = 'sleep'`, s.UserID); err != nil {
+		t.Fatal(err)
+	}
+	s.Script(sim.Call("set_supplement", `{"action":"set","name":"melatonin","dose":null,"time":"21:00","days":null}`), sim.Say("Saved."))
+	s.Text("melatonin at 9pm")
+
+	tick := func(when time.Time) string {
+		t.Helper()
+		n := len(s.Sends())
+		s.Set(when)
+		s.Tick()
+		return s.WaitSends(n + 1)[n]
+	}
+	if got := tick(at(21, 0)); got != "Time for melatonin. Reply done once you've taken it, or skip." {
+		t.Fatalf("reminder = %q", got)
+	}
+	if got := tick(at(21, 30)); !strings.HasPrefix(got, "Bedtime soon: ") {
+		t.Fatalf("bedtime reminder = %q", got)
+	}
+	client := s.Agent.LLM
+	s.Agent.LLM = nil
+	reply := s.Text("done")
+	s.Agent.LLM = client
+	if !strings.HasPrefix(reply, "Logged melatonin taken.") {
+		t.Errorf("done after the bedtime reminder = %q", reply)
+	}
+}

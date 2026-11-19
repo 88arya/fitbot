@@ -55,11 +55,19 @@ RETURNING *;
 
 -- name: DeliveryBefore :one
 -- The scheduled text that is the user's newest outbound message before
--- message before_id, if that message is one.
+-- message before_id, if that message is one. Texts that never reached the
+-- user and scheduled texts of the passive kinds, which ask nothing, are
+-- looked past, so a water nudge between a question and its answer doesn't
+-- hide the question.
 SELECT d.* FROM deliveries d
 WHERE d.user_id = @user_id AND d.message_id = (
     SELECT m.id FROM messages m
     WHERE m.user_id = @user_id AND m.direction = 'outbound' AND m.id < @before_id
+        AND m.status NOT IN ('failed', 'sending_failed', 'delivery_failed')
+        AND NOT EXISTS (
+            SELECT 1 FROM deliveries p
+            WHERE p.message_id = m.id AND p.kind = ANY(sqlc.arg(passive)::text[])
+        )
     ORDER BY m.id DESC
     LIMIT 1
 );

@@ -579,3 +579,94 @@ func TestCheckinSettings(t *testing.T) {
 		t.Errorf("unmute = %q", reply)
 	}
 }
+
+// TestCheckinReplyPastNudge checks a short reply looks past the scheduled
+// texts that ask nothing: "done" after two water nudges still answers the
+// supplement reminder before them, once even when rerun. It still stops at
+// a gym reminder, at Fitbot's reply to another text, and at a reminder
+// from before yesterday.
+func TestCheckinReplyPastNudge(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	day := func(d, h, m int) time.Time { return time.Date(2026, 11, d, h, m, 0, 0, loc) }
+	s := sim.New(t, day(3, 6, 0))
+	s.Agent.WaterNudges = 2
+	// Legs on Tuesdays at 6:00 PM.
+	setupWeek(t, s, map[int]string{2: "18:00"})
+	s.Script(sim.Call("set_supplement", supplementCall("set", `"zinc"`, "null", `"11:00"`, "null")), sim.Say("Saved."))
+	s.Text("zinc at 11")
+
+	tick := func(at time.Time) string {
+		t.Helper()
+		n := len(s.Sends())
+		s.Set(at)
+		s.Tick()
+		return s.WaitSends(n + 1)[n]
+	}
+	tick(day(3, 8, 0))
+	if got := tick(day(3, 11, 0)); got != "Time for zinc. Reply done once you've taken it, or skip." {
+		t.Fatalf("reminder = %q", got)
+	}
+	for _, at := range []time.Time{day(3, 12, 30), day(3, 17, 0)} {
+		if got := tick(at); !strings.HasPrefix(got, "Water: ") {
+			t.Fatalf("%s nudge = %q", at.Format("15:04"), got)
+		}
+	}
+	client := s.Agent.LLM
+	s.Agent.LLM = nil
+	reply := s.Text("done")
+	s.Agent.LLM = client
+	if !strings.HasPrefix(reply, "Logged zinc taken. Supplements today: zinc taken.") {
+		t.Errorf("done after two nudges = %q", reply)
+	}
+	s.Retry()
+	if again := s.Rerun(); again != reply {
+		t.Errorf("rerun = %q, want %q", again, reply)
+	}
+	if got := s.Rows(`SELECT count(*) FROM supplement_logs`); fmt.Sprint(got) != "[1]" {
+		t.Errorf("supplement logs = %v, want 1", got)
+	}
+
+	// The gym reminder asks nothing either, but "yes" after it could mean
+	// the workout, so it goes to the LLM.
+	if got := tick(day(3, 18, 0)); !strings.Contains(got, "legs") {
+		t.Fatalf("gym reminder = %q", got)
+	}
+	s.Script(sim.Say("Nice, have a good one."))
+	if reply := s.Text("yes"); reply != "Nice, have a good one." {
+		t.Errorf("yes after the gym reminder = %q", reply)
+	}
+
+	// Wednesday: Fitbot's reply to "100ml" comes between the reminder and
+	// the nudge, so "done" answers that reply, through the LLM.
+	tick(day(4, 8, 0))
+	tick(day(4, 11, 0))
+	if reply := s.Text("100ml"); !strings.HasPrefix(reply, "Logged 100 ml water.") {
+		t.Errorf("100ml = %q", reply)
+	}
+	if got := tick(day(4, 12, 30)); !strings.HasPrefix(got, "Water: ") {
+		t.Fatalf("Wednesday's nudge = %q", got)
+	}
+	s.Script(sim.Say("Done what?"))
+	if reply := s.Text("done"); reply != "Done what?" {
+		t.Errorf("done after a reply and a nudge = %q", reply)
+	}
+
+	// Thursday's reminder with only a nudge after it is too old to answer
+	// on Saturday.
+	tick(day(5, 8, 0))
+	tick(day(5, 11, 0))
+	if _, err := s.Pool.Exec(s.Ctx, `INSERT INTO settings (key, value, updated_at) VALUES
+		('morning_checkin', 'off', now()), ('supplement_reminders', 'off', now())`); err != nil {
+		t.Fatal(err)
+	}
+	if got := tick(day(7, 12, 30)); !strings.HasPrefix(got, "Water: ") {
+		t.Fatalf("Saturday's nudge = %q", got)
+	}
+	s.Script(sim.Say("Taken when?"))
+	if reply := s.Text("done"); reply != "Taken when?" {
+		t.Errorf("done two days later = %q", reply)
+	}
+	if got := s.Rows(`SELECT count(*) FROM supplement_logs WHERE local_date = '2026-11-05'`); fmt.Sprint(got) != "[0]" {
+		t.Errorf("Thursday's logs = %v, want none", got)
+	}
+}

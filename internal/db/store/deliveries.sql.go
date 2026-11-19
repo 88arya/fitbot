@@ -71,20 +71,29 @@ SELECT d.id, d.user_id, d.kind, d.local_date, d.scheduled_at, d.run_at, d.status
 WHERE d.user_id = $1 AND d.message_id = (
     SELECT m.id FROM messages m
     WHERE m.user_id = $1 AND m.direction = 'outbound' AND m.id < $2
+        AND m.status NOT IN ('failed', 'sending_failed', 'delivery_failed')
+        AND NOT EXISTS (
+            SELECT 1 FROM deliveries p
+            WHERE p.message_id = m.id AND p.kind = ANY($3::text[])
+        )
     ORDER BY m.id DESC
     LIMIT 1
 )
 `
 
 type DeliveryBeforeParams struct {
-	UserID   int64 `json:"user_id"`
-	BeforeID int64 `json:"before_id"`
+	UserID   int64    `json:"user_id"`
+	BeforeID int64    `json:"before_id"`
+	Passive  []string `json:"passive"`
 }
 
 // The scheduled text that is the user's newest outbound message before
-// message before_id, if that message is one.
+// message before_id, if that message is one. Texts that never reached the
+// user and scheduled texts of the passive kinds, which ask nothing, are
+// looked past, so a water nudge between a question and its answer doesn't
+// hide the question.
 func (q *Queries) DeliveryBefore(ctx context.Context, arg DeliveryBeforeParams) (Delivery, error) {
-	row := q.db.QueryRow(ctx, deliveryBefore, arg.UserID, arg.BeforeID)
+	row := q.db.QueryRow(ctx, deliveryBefore, arg.UserID, arg.BeforeID, arg.Passive)
 	var i Delivery
 	err := row.Scan(
 		&i.ID,

@@ -36,6 +36,13 @@ const (
 	kindBedtime     = "bedtime_reminder"
 )
 
+// passiveKinds are scheduled texts that ask nothing, so a short reply after
+// one answers the text before it: "done" after a water nudge still answers
+// the supplement reminder the nudge landed behind. A new kind that asks
+// nothing goes here, unless a "done" after it could mean something, like
+// the gym reminder's "Time to head out".
+var passiveKinds = []string{kindWater, kindBedtime}
+
 const (
 	// nightLead is how long before bedtime the night check-in goes, and
 	// lastNight the latest it goes, for a bedtime after midnight.
@@ -693,16 +700,17 @@ func isReplyWord(body string) bool {
 }
 
 // checkinReply answers a short yes or no reply to the scheduled text just
-// before it, when that text asked about one thing: "yes" to "Did you make
-// it to the gym?" logs the sessions done, and "done" to a supplement
-// reminder logs them taken. Anything else, or a text that asked about both
-// a workout and supplements, goes to the LLM.
+// before it, looking past texts that ask nothing (passiveKinds), when that
+// text asked about one thing: "yes" to "Did you make it to the gym?" logs
+// the sessions done, and "done" to a supplement reminder logs them taken.
+// Anything else, or a text that asked about both a workout and
+// supplements, goes to the LLM.
 func (a *Agent) checkinReply(ctx context.Context, userID int64, in store.Message) (string, bool, error) {
 	yes, ok := replyWord(in.Body)
 	if !ok {
 		return "", false, nil
 	}
-	d, err := a.Store.DeliveryBefore(ctx, store.DeliveryBeforeParams{UserID: userID, BeforeID: in.ID})
+	d, err := a.Store.DeliveryBefore(ctx, store.DeliveryBeforeParams{UserID: userID, BeforeID: in.ID, Passive: passiveKinds})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
 	}
