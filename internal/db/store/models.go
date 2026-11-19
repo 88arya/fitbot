@@ -108,6 +108,7 @@ type Message struct {
 	CostUsd    pgtype.Numeric     `json:"cost_usd"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	ReplyTo    pgtype.Int8        `json:"reply_to"`
 }
 
 type Pause struct {

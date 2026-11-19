@@ -26,7 +26,7 @@ const insertInbound = `-- name: InsertInbound :one
 INSERT INTO messages (user_id, direction, body, provider_id, status, parts, cost_usd)
 VALUES ($1, 'inbound', $2, $3, 'received', $4, $5)
 ON CONFLICT (provider_id) DO NOTHING
-RETURNING id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at
+RETURNING id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at, reply_to
 `
 
 type InsertInboundParams struct {
@@ -59,6 +59,7 @@ func (q *Queries) InsertInbound(ctx context.Context, arg InsertInboundParams) (M
 		&i.CostUsd,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReplyTo,
 	)
 	return i, err
 }
@@ -92,18 +93,21 @@ func (q *Queries) InsertLLMCall(ctx context.Context, arg InsertLLMCallParams) er
 }
 
 const insertOutbound = `-- name: InsertOutbound :one
-INSERT INTO messages (user_id, direction, body, status)
-VALUES ($1, 'outbound', $2, 'sending')
-RETURNING id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at
+INSERT INTO messages (user_id, direction, body, status, reply_to)
+VALUES ($1, 'outbound', $2, 'sending', $3)
+RETURNING id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at, reply_to
 `
 
 type InsertOutboundParams struct {
-	UserID int64  `json:"user_id"`
-	Body   string `json:"body"`
+	UserID  int64       `json:"user_id"`
+	Body    string      `json:"body"`
+	ReplyTo pgtype.Int8 `json:"reply_to"`
 }
 
+// reply_to is the inbound text this answers, or NULL for a text Fitbot
+// starts.
 func (q *Queries) InsertOutbound(ctx context.Context, arg InsertOutboundParams) (Message, error) {
-	row := q.db.QueryRow(ctx, insertOutbound, arg.UserID, arg.Body)
+	row := q.db.QueryRow(ctx, insertOutbound, arg.UserID, arg.Body, arg.ReplyTo)
 	var i Message
 	err := row.Scan(
 		&i.ID,
@@ -116,6 +120,7 @@ func (q *Queries) InsertOutbound(ctx context.Context, arg InsertOutboundParams) 
 		&i.CostUsd,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReplyTo,
 	)
 	return i, err
 }
@@ -163,10 +168,14 @@ func (q *Queries) MarkOutboundSent(ctx context.Context, arg MarkOutboundSentPara
 }
 
 const recentMessages = `-- name: RecentMessages :many
-SELECT id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at FROM (
-    SELECT id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at FROM messages WHERE user_id = $1 AND id <= $3 ORDER BY created_at DESC, id DESC LIMIT $2
+SELECT id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at, reply_to FROM (
+    SELECT id, user_id, direction, body, provider_id, status, parts, cost_usd, created_at, updated_at, reply_to FROM messages
+    WHERE user_id = $1 AND COALESCE(reply_to, id) <= $3::bigint
+        AND (reply_to IS NULL OR reply_to < $3::bigint)
+    ORDER BY COALESCE(reply_to, id) DESC, id DESC
+    LIMIT $2
 ) recent
-ORDER BY created_at, id
+ORDER BY COALESCE(reply_to, id), id
 `
 
 type RecentMessagesParams struct {
@@ -176,7 +185,9 @@ type RecentMessagesParams struct {
 }
 
 // The user's last messages up to the one with id through, oldest first, so
-// a reply never sees a text sent after the one it answers.
+// a reply never sees a text sent after the one it answers. A reply sits
+// right after the text it answers, wherever its id falls, and a reply to
+// through itself (an earlier run of the same text) is left out.
 func (q *Queries) RecentMessages(ctx context.Context, arg RecentMessagesParams) ([]Message, error) {
 	rows, err := q.db.Query(ctx, recentMessages, arg.UserID, arg.Limit, arg.Through)
 	if err != nil {
@@ -197,6 +208,7 @@ func (q *Queries) RecentMessages(ctx context.Context, arg RecentMessagesParams) 
 			&i.CostUsd,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReplyTo,
 		); err != nil {
 			return nil, err
 		}
@@ -209,7 +221,7 @@ func (q *Queries) RecentMessages(ctx context.Context, arg RecentMessagesParams) 
 }
 
 const unansweredTexts = `-- name: UnansweredTexts :many
-SELECT m.id, m.user_id, m.direction, m.body, m.provider_id, m.status, m.parts, m.cost_usd, m.created_at, m.updated_at FROM messages m JOIN users u ON u.id = m.user_id
+SELECT m.id, m.user_id, m.direction, m.body, m.provider_id, m.status, m.parts, m.cost_usd, m.created_at, m.updated_at, m.reply_to FROM messages m JOIN users u ON u.id = m.user_id
 WHERE m.direction = 'inbound' AND m.status = 'received' AND u.phone = ANY($1::text[])
 ORDER BY m.id
 `
@@ -236,6 +248,7 @@ func (q *Queries) UnansweredTexts(ctx context.Context, phones []string) ([]Messa
 			&i.CostUsd,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReplyTo,
 		); err != nil {
 			return nil, err
 		}

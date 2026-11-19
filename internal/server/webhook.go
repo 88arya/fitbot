@@ -33,10 +33,16 @@ type SMS struct {
 	AllowedSenders []string
 
 	replies sync.WaitGroup
-	// mu guards recovering, which holds a channel for each user whose
-	// unanswered texts Recover is still answering, closed when done.
-	mu         sync.Mutex
-	recovering map[int64]chan struct{}
+	// mu guards queues, which holds for each user with replies in progress
+	// a channel closed when the newest is done. Each reply waits for the one
+	// queued before it, so a user's texts are answered one at a time, in
+	// order, and "undo" never runs while the change before it is still being
+	// made.
+	mu     sync.Mutex
+	queues map[int64]chan struct{}
+	// inserting is held while a text is stored and queued, so texts queue
+	// in the order of their ids.
+	inserting sync.Mutex
 }
 
 func (s *SMS) handleTelnyx(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +89,7 @@ func (s *SMS) handleInbound(w http.ResponseWriter, r *http.Request, e telnyx.Eve
 		s.fail(w, e, "storing user", err)
 		return
 	}
+	s.inserting.Lock()
 	msg, err := s.Store.InsertInbound(ctx, store.InsertInboundParams{
 		UserID:     user.ID,
 		Body:       e.Text,
@@ -90,6 +97,11 @@ func (s *SMS) handleInbound(w http.ResponseWriter, r *http.Request, e telnyx.Eve
 		Parts:      parts(e.Parts),
 		CostUsd:    db.Numeric(e.Cost),
 	})
+	var wait, done chan struct{}
+	if err == nil {
+		wait, done = s.queue(user.ID)
+	}
+	s.inserting.Unlock()
 	if errors.Is(err, pgx.ErrNoRows) {
 		slog.Info("ignored duplicate webhook", "id", e.ID)
 		webhookEvents.WithLabelValues(e.Type, "duplicate").Inc()
@@ -111,14 +123,43 @@ func (s *SMS) handleInbound(w http.ResponseWriter, r *http.Request, e telnyx.Eve
 	slog.Info("text received", "id", e.ID, "from", e.From, "message_id", msg.ID)
 
 	s.replies.Go(func() {
-		s.waitRecovery(user.ID)
+		defer s.dequeue(user.ID, done)
+		if wait != nil {
+			<-wait
+		}
 		s.reply(context.WithoutCancel(ctx), user, msg)
 	})
 }
 
+// queue puts a reply at the end of the user's queue. It returns wait, closed
+// when the reply before it is done (nil if none), and done, which the reply
+// passes to dequeue when it finishes.
+func (s *SMS) queue(userID int64) (wait, done chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queues == nil {
+		s.queues = map[int64]chan struct{}{}
+	}
+	wait, done = s.queues[userID], make(chan struct{})
+	s.queues[userID] = done
+	return wait, done
+}
+
+// dequeue ends a reply, letting the next of the user's through.
+func (s *SMS) dequeue(userID int64, done chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(done)
+	if s.queues[userID] == done {
+		delete(s.queues, userID)
+	}
+}
+
 // WaitReplies waits for replies in progress and reports whether they all
 // finished before ctx ended. Shutdown needs this because a text is
-// acknowledged before its reply, so Telnyx won't send it again.
+// acknowledged before its reply, so Telnyx won't send it again. Texts still
+// queued when it gives up stay received, and Recover answers them on the
+// next start if they're recent enough.
 func (s *SMS) WaitReplies(ctx context.Context) bool {
 	done := make(chan struct{})
 	go func() {
@@ -186,7 +227,7 @@ func (s *SMS) reply(ctx context.Context, user store.User, in store.Message) {
 			text = out
 		}
 	}
-	s.send(ctx, user, text)
+	s.send(ctx, user, text, in.ID)
 	// Answered even if the send failed or the reply ran out of time: the
 	// agent's changes are made, and running it again after a restart would
 	// only send the same reply.
@@ -211,12 +252,12 @@ const markTimeout = 5 * time.Second
 // Recover answers texts left without a reply by a crash or a restart
 // mid-reply, since Telnyx won't send them again. It lists them now, so call
 // it before taking webhooks, and answers them in the background, each
-// user's in order and users in parallel, which WaitReplies waits for. A
-// new text from a user waits until their recovered texts are done, so
-// replies keep their order and "undo" reverses the right change. A text
-// too late to answer (see agent.Late) is marked missed instead, and the
-// user gets one notice quoting the last of theirs from the past day, so
-// they know to send it again. Tool calls are keyed on the message, so a
+// user's in order and users in parallel, which WaitReplies waits for. They
+// take the user's place in the reply queue, so a new text waits until
+// their recovered texts are done. A text too late to answer (see
+// agent.Late) is marked missed instead, and the user gets one notice
+// quoting the last of theirs from the past day, so they know to send it
+// again. Tool calls are keyed on the message, so a
 // change the first run already made isn't made twice.
 func (s *SMS) Recover(ctx context.Context) error {
 	texts, err := s.Store.UnansweredTexts(ctx, s.AllowedSenders)
@@ -238,16 +279,9 @@ func (s *SMS) Recover(ctx context.Context) error {
 	ctx = context.WithoutCancel(ctx)
 	for _, id := range users {
 		// A second Recover for a user still recovering waits for the first.
-		wait := s.recovery(id)
-		done := make(chan struct{})
-		s.mu.Lock()
-		if s.recovering == nil {
-			s.recovering = map[int64]chan struct{}{}
-		}
-		s.recovering[id] = done
-		s.mu.Unlock()
+		wait, done := s.queue(id)
 		s.replies.Go(func() {
-			defer s.recovered(id, done)
+			defer s.dequeue(id, done)
 			if wait != nil {
 				<-wait
 			}
@@ -255,32 +289,6 @@ func (s *SMS) Recover(ctx context.Context) error {
 		})
 	}
 	return nil
-}
-
-// recovery is closed once the user's recovered texts are answered, or nil
-// when none are being answered.
-func (s *SMS) recovery(userID int64) chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.recovering[userID]
-}
-
-// recovered ends a recovery for a user, letting their new texts through
-// unless a later one is still running.
-func (s *SMS) recovered(userID int64, done chan struct{}) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	close(done)
-	if s.recovering[userID] == done {
-		delete(s.recovering, userID)
-	}
-}
-
-// waitRecovery waits until the user's recovered texts are answered.
-func (s *SMS) waitRecovery(userID int64) {
-	if done := s.recovery(userID); done != nil {
-		<-done
-	}
 }
 
 // recover answers one user's unanswered texts, oldest first, after a
@@ -318,7 +326,9 @@ func (s *SMS) recover(ctx context.Context, userID int64, texts []store.Message) 
 		}
 	}
 	if len(missed) > 0 {
-		s.send(ctx, user, missedText(missed))
+		// The notice answers no one text, so it isn't linked to one and the
+		// recovered texts' histories leave it out.
+		s.send(ctx, user, missedText(missed), 0)
 	}
 	for _, m := range answer {
 		slog.Info("answering text late", "message_id", m.ID)
@@ -372,14 +382,16 @@ func (s *SMS) Greet(ctx context.Context) {
 			continue
 		}
 		if n == 0 {
-			s.send(ctx, user, agent.Intro())
+			s.send(ctx, user, agent.Intro(), 0)
 		}
 	}
 }
 
-// send stores text as an outbound message and sends it.
-func (s *SMS) send(ctx context.Context, user store.User, text string) {
-	out, err := s.Store.InsertOutbound(ctx, store.InsertOutboundParams{UserID: user.ID, Body: text})
+// send stores text as an outbound message and sends it. replyTo is the
+// inbound text it answers, or 0.
+func (s *SMS) send(ctx context.Context, user store.User, text string, replyTo int64) {
+	out, err := s.Store.InsertOutbound(ctx, store.InsertOutboundParams{UserID: user.ID, Body: text,
+		ReplyTo: pgtype.Int8{Int64: replyTo, Valid: replyTo != 0}})
 	if err != nil {
 		slog.Error("storing outbound text", "to", user.Phone, "err", err)
 		return

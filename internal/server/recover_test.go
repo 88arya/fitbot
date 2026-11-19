@@ -75,11 +75,12 @@ func TestRecover(t *testing.T) {
 	}
 
 	// Each reply's request has the conversation up to its own text, without
-	// the missed ones.
+	// the missed ones or the notice, and the second has the first's reply.
 	h.fakes.mu.Lock()
 	requests := append([][]llm.Message(nil), h.fakes.requests...)
 	h.fakes.mu.Unlock()
-	for i, want := range []string{"[user:hi assistant:hello user:first]", "[user:hi assistant:hello user:first user:second]"} {
+	for i, want := range []string{"[user:hi assistant:hello user:first]",
+		"[user:hi assistant:hello user:first assistant:" + sent[1] + " user:second]"} {
 		var got []string
 		for _, m := range requests[i][1:] {
 			got = append(got, m.Role+":"+m.Content)
@@ -192,8 +193,19 @@ func TestRecoverFirst(t *testing.T) {
 	h.fakes.mu.Lock()
 	requests := append([][]llm.Message(nil), h.fakes.requests...)
 	h.fakes.mu.Unlock()
-	if len(requests) != 2 || requests[0][len(requests[0])-1].Content != "left over" ||
-		requests[1][len(requests[1])-1].Content != "new one" || !strings.HasPrefix(sent[0], "reply 1") || !strings.HasPrefix(sent[1], "reply 2") {
-		t.Errorf("sent = %q", sent)
+	if len(requests) != 2 || !strings.HasPrefix(sent[0], "reply 1") || !strings.HasPrefix(sent[1], "reply 2") {
+		t.Fatalf("sent = %q", sent)
+	}
+	// The recovered text doesn't see the new one, and the new one sees the
+	// recovered text's reply.
+	for i, want := range []string{"[user:hi assistant:hello user:left over]",
+		"[user:hi assistant:hello user:left over assistant:" + sent[0] + " user:new one]"} {
+		var got []string
+		for _, m := range requests[i][1:] {
+			got = append(got, m.Role+":"+m.Content)
+		}
+		if fmt.Sprint(got) != want {
+			t.Errorf("request %d history = %v, want %s", i+1, got, want)
+		}
 	}
 }

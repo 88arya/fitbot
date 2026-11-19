@@ -7,8 +7,10 @@ ON CONFLICT (provider_id) DO NOTHING
 RETURNING *;
 
 -- name: InsertOutbound :one
-INSERT INTO messages (user_id, direction, body, status)
-VALUES ($1, 'outbound', $2, 'sending')
+-- reply_to is the inbound text this answers, or NULL for a text Fitbot
+-- starts.
+INSERT INTO messages (user_id, direction, body, status, reply_to)
+VALUES (@user_id, 'outbound', @body, 'sending', sqlc.narg(reply_to))
 RETURNING *;
 
 -- name: MarkOutboundSent :exec
@@ -29,11 +31,17 @@ WHERE provider_id = $1;
 
 -- name: RecentMessages :many
 -- The user's last messages up to the one with id through, oldest first, so
--- a reply never sees a text sent after the one it answers.
+-- a reply never sees a text sent after the one it answers. A reply sits
+-- right after the text it answers, wherever its id falls, and a reply to
+-- through itself (an earlier run of the same text) is left out.
 SELECT * FROM (
-    SELECT * FROM messages WHERE user_id = $1 AND id <= sqlc.arg(through) ORDER BY created_at DESC, id DESC LIMIT $2
+    SELECT * FROM messages
+    WHERE user_id = $1 AND COALESCE(reply_to, id) <= sqlc.arg(through)::bigint
+        AND (reply_to IS NULL OR reply_to < sqlc.arg(through)::bigint)
+    ORDER BY COALESCE(reply_to, id) DESC, id DESC
+    LIMIT $2
 ) recent
-ORDER BY created_at, id;
+ORDER BY COALESCE(reply_to, id), id;
 
 -- name: MarkInbound :exec
 -- Sets an inbound text's status: answered once its reply is sent, or
