@@ -89,6 +89,12 @@ func runStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
 	return startOf(states, day, func(s, row store.BodyState) bool { return s.State == row.State })
 }
 
+// planStart is like runStart but stops at a manual row, so it is when code
+// began working out targets for the state.
+func planStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
+	return startOf(states, day, func(s, row store.BodyState) bool { return s.State == row.State && isManual(s) == isManual(row) })
+}
+
 // rateStart is the day the rate in force on day began: the earliest of the
 // consecutive rows with its state, daily change, and manual or not, so
 // protein or fat set by hand doesn't restart it but a new pace does.

@@ -686,3 +686,34 @@ func TestDriftNoSafeCut(t *testing.T) {
 		t.Errorf("review = %q\nwant %q", got, want)
 	}
 }
+
+// TestPlanSince checks get_plan counts the plan from where it began: protein
+// set midway doesn't restart it, and after a slower pace it says when the
+// pace and the cut began and plans each day at the rate it had.
+func TestPlanSince(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	weekOf(t, s, week(1), 175, 2230)
+	weekOf(t, s, week(2), 174, 2230)
+	s.Set(week(3))
+	one(t, s, "protein 180", "set_goals", `{"goals":[{"metric":"protein","value":180,"unit":"g"}]}`, "180")
+	weekOf(t, s, week(3), 173, 2230)
+	// Mon Sep 28: 21 days at 500 cal is 10,500 cal, 3 lbs.
+	s.Set(week(4))
+	one(t, s, "plan", "get_plan", `{}`, "Plan: moderate cut since Sep 7, -500 cal a day")
+	one(t, s, "plan", "get_plan", `{}`, "Since the plan started 21 days ago, the 7-day average went from 175 lbs to 173 lbs (-2 lbs), "+
+		"against about -3 lbs planned by now.")
+
+	// Thu Oct 1 slows to a light cut. Mon Oct 5: 24 days at 500 and 4 at
+	// 250 is 13,000 cal, 3.7 lbs.
+	s.Set(week(4).AddDate(0, 0, 3))
+	one(t, s, "slower", "set_state", stateCall("cut", `"light"`), "light cut")
+	weekOf(t, s, week(4), 172.5, 2480)
+	s.Set(week(5))
+	one(t, s, "plan", "get_plan", `{}`, "Plan: light cut since Oct 1 (the cut began Sep 7), -250 cal a day")
+	one(t, s, "plan", "get_plan", `{}`, "Since the plan started 28 days ago, the 7-day average went from 175 lbs to 172.5 lbs (-2.5 lbs), "+
+		"against about -3.7 lbs planned by now.")
+}

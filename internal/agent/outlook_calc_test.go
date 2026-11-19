@@ -166,7 +166,8 @@ func TestDriftText(t *testing.T) {
 
 // TestRateStart checks the rate's start reaches back over rows with the same
 // state and daily change, a protein row or a tier with the same change, and
-// stops at a new change, a new state, or a manual row.
+// stops at a new change, a new state, or a manual row; and the plan's start
+// stops at the manual row where the state's start doesn't.
 func TestRateStart(t *testing.T) {
 	d := func(day int) pgtype.Date {
 		return pgtype.Date{Time: time.Date(2026, 9, day, 0, 0, 0, 0, time.UTC), Valid: true}
@@ -188,5 +189,13 @@ func TestRateStart(t *testing.T) {
 	}
 	if got := rateStart(nil, d(1)); got.Valid {
 		t.Errorf("no states: %v", got)
+	}
+	// The cut's targets began Sep 3, after the manual row, though the cut
+	// itself began Sep 1.
+	if got := planStart(states, d(11)); !got.Time.Equal(d(3).Time) {
+		t.Errorf("plan start = %s, want Sep 3", got.Time.Format(time.DateOnly))
+	}
+	if got := runStart(states, d(11)); !got.Time.Equal(d(1).Time) {
+		t.Errorf("run start = %s, want Sep 1", got.Time.Format(time.DateOnly))
 	}
 }

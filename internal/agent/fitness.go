@@ -549,12 +549,18 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 	if err != nil {
 		return "", err
 	}
+	// The plan counts from when targets began for this state, over every
+	// rate it ran at; "since" is when the current rate began.
+	since, began := rateStart(states, today), planStart(states, today)
 	var b strings.Builder
-	fmt.Fprintf(&b, "Plan: %s since %s, %s a day from maintenance, %s. %s", planName(row.State, row.Tier), shortDate(row.StartDate),
-		signed(delta), rateText(delta), targetsText(last, user))
+	fmt.Fprintf(&b, "Plan: %s since %s", planName(row.State, row.Tier), shortDate(since))
+	if began.Time.Before(since.Time) {
+		fmt.Fprintf(&b, " (the %s began %s)", row.State, shortDate(began))
+	}
+	fmt.Fprintf(&b, ", %s a day from maintenance, %s. %s", signed(delta), rateText(delta), targetsText(last, user))
 	fmt.Fprintf(&b, " Maintenance estimate: %s cal. The target is the same every day, training or rest.", commas(int(last.Tdee+last.Adjustment)))
 
-	first, err := q.FirstTargetChangeSince(ctx, store.FirstTargetChangeSinceParams{UserID: user.ID, Day: row.StartDate})
+	first, err := q.FirstTargetChangeSince(ctx, store.FirstTargetChangeSinceParams{UserID: user.ID, Day: began})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
@@ -563,9 +569,17 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 		return "", err
 	}
 	if first.ID != 0 && t.days > 0 {
-		days := int(today.Time.Sub(row.StartDate.Time).Hours() / 24)
+		days, planned := 0, 0
+		for d := first.LocalDate; d.Time.Before(today.Time); d = addDays(d, 1) {
+			days++
+			if r, ok := stateRowOn(states, d); ok && !isManual(r) {
+				if dd, ok := dailyDelta(r); ok {
+					planned += dd
+				}
+			}
+		}
 		start := tenths(int(first.WeightGrams))
-		expected := int(math.Round(float64(delta) * float64(days) * 10 / caloriesPerPound))
+		expected := int(math.Round(float64(planned) * 10 / caloriesPerPound))
 		fmt.Fprintf(&b, " Since the plan started %s, the 7-day average went from %s to %s (%s), against about %s planned by now.",
 			plural(days, "day")+" ago", lbs(start), lbs(t.avg), signedLbs(t.avg-start), signedLbs(expected))
 	}
