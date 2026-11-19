@@ -605,3 +605,84 @@ func TestManualMaintainNoStats(t *testing.T) {
 		t.Errorf("reply = %q", got)
 	}
 }
+
+// maintainAt sets the simulated user maintaining at a target of lbs, with
+// stats given as set_profile arguments.
+func maintainAt(t *testing.T, s *sim.Sim, lbs float64, stats string) {
+	t.Helper()
+	logged(t, s, "weighed", "log_weight", fmt.Sprintf(`{"weight":%g,"unit":null,"date":null}`, lbs))
+	logged(t, s, "stats", "set_profile", stats)
+	logged(t, s, "maintain", "set_state", stateCall("maintain", `"auto"`))
+	one(t, s, "target", "set_goals", fmt.Sprintf(`{"goals":[{"metric":"weight","value":%g,"unit":"lbs"}]}`, lbs), "")
+}
+
+// TestReviewAfterChange checks a week that didn't all run at the current
+// rate isn't judged: a cut changed to maintain on a Thursday gets no review
+// the Monday after, and the week after that is judged as usual.
+func TestReviewAfterChange(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	for i, avg := range []float64{175, 174, 173} {
+		weekOf(t, s, week(i+1), avg, 2230)
+	}
+	s.Set(week(3).AddDate(0, 0, 3))
+	logged(t, s, "maintain now", "set_state", stateCall("maintain", "null"))
+	if got := reviewOn(t, s, week(4)); got != "" {
+		t.Errorf("review of the week that changed = %q", got)
+	}
+	if got := s.Rows(`SELECT outcome FROM target_reviews WHERE week_start = '2026-09-21'`); fmt.Sprint(got) != "[unknown]" {
+		t.Errorf("outcome = %v", got)
+	}
+	weekOf(t, s, week(4), 172, 2730)
+	if got := reviewOn(t, s, week(5)); !strings.HasPrefix(got, "Progress check: your average weight changed -1 lbs last week, against 0 lbs") {
+		t.Errorf("first full week on maintain = %q", got)
+	}
+}
+
+// TestReviewMondayChange checks a state changed on Monday before the review
+// isn't judged by Sunday's state: a maintain holding at its target that
+// becomes a cut isn't told it reached the target, and a drifted one that
+// becomes a cut isn't told to cut.
+func TestReviewMondayChange(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	for _, c := range []struct {
+		name  string
+		weeks []float64
+	}{
+		{"holding", []float64{173, 173, 173}},
+		{"drifted", []float64{173, 173, 175.5}},
+	} {
+		s := sim.New(t, week1)
+		maintainAt(t, s, 173, stats175)
+		for i, avg := range c.weeks {
+			weekOf(t, s, week(i+1), avg, 0)
+		}
+		s.Set(time.Date(2026, 9, 28, 7, 0, 0, 0, loc))
+		logged(t, s, "light cut", "set_state", stateCall("cut", `"light"`))
+		if got := reviewOn(t, s, week(4)); got != "" {
+			t.Errorf("%s: review = %q", c.name, got)
+		}
+	}
+}
+
+// TestDriftNoSafeCut checks a user whose deficit limit is under a light
+// cut's 250 cal isn't told to reply "light cut".
+func TestDriftNoSafeCut(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	maintainAt(t, s, 130, `{"height_cm":160,"age":60,"sex":"female","activity":"sedentary"}`)
+	for i, avg := range []float64{130, 130.3, 130.6, 130.9, 131.2, 131.5, 131.8, 132.1} {
+		weekOf(t, s, week(i+1), avg, 0)
+	}
+	want := "Your average weight last week was 132.1 lbs, 2.1 lbs above the 130 lbs you're holding. Tell me if you'd like a new target."
+	if got := reviewOn(t, s, week(9)); got != want {
+		t.Errorf("review = %q\nwant %q", got, want)
+	}
+}

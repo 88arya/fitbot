@@ -163,3 +163,30 @@ func TestDriftText(t *testing.T) {
 		t.Errorf("below = %q", got)
 	}
 }
+
+// TestRateStart checks the rate's start reaches back over rows with the same
+// state and daily change, a protein row or a tier with the same change, and
+// stops at a new change, a new state, or a manual row.
+func TestRateStart(t *testing.T) {
+	d := func(day int) pgtype.Date {
+		return pgtype.Date{Time: time.Date(2026, 9, day, 0, 0, 0, 0, time.UTC), Valid: true}
+	}
+	delta := func(n int32) pgtype.Int4 { return pgtype.Int4{Int32: n, Valid: true} }
+	tier := func(s string) pgtype.Text { return pgtype.Text{String: s, Valid: true} }
+	states := []store.BodyState{
+		{State: stateCut, Tier: tier(tierManual), StartDate: d(1)},
+		{State: stateCut, Tier: tier("moderate"), CalorieDelta: delta(-500), StartDate: d(3)},
+		{State: stateCut, Tier: tier("moderate"), CalorieDelta: delta(-500), StartDate: d(5)},
+		{State: stateCut, Tier: tier(tierCustom), CalorieDelta: delta(-500), StartDate: d(7)},
+		{State: stateCut, Tier: tier("light"), CalorieDelta: delta(-250), StartDate: d(9)},
+		{State: stateMaintain, CalorieDelta: delta(0), StartDate: d(12)},
+	}
+	for _, c := range []struct{ day, want int }{{2, 1}, {3, 3}, {6, 3}, {8, 3}, {9, 9}, {11, 9}, {12, 12}, {20, 12}} {
+		if got := rateStart(states, d(c.day)); !got.Time.Equal(d(c.want).Time) {
+			t.Errorf("Sep %d: start %s, want Sep %d", c.day, got.Time.Format(time.DateOnly), c.want)
+		}
+	}
+	if got := rateStart(nil, d(1)); got.Valid {
+		t.Errorf("no states: %v", got)
+	}
+}

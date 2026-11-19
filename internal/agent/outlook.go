@@ -86,6 +86,22 @@ func loadOutlook(ctx context.Context, q *store.Queries, userID int64, day pgtype
 // consecutive rows with that state, since a new tier or protein set by hand
 // saves a new row without starting the state over.
 func runStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
+	return startOf(states, day, func(s, row store.BodyState) bool { return s.State == row.State })
+}
+
+// rateStart is the day the rate in force on day began: the earliest of the
+// consecutive rows with its state, daily change, and manual or not, so
+// protein or fat set by hand doesn't restart it but a new pace does.
+func rateStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
+	return startOf(states, day, func(s, row store.BodyState) bool {
+		return s.State == row.State && s.CalorieDelta == row.CalorieDelta && isManual(s) == isManual(row)
+	})
+}
+
+// startOf walks back from the row in force on day over the rows before it,
+// for as long as same reports each one continues it, and returns the
+// earliest one's start.
+func startOf(states []store.BodyState, day pgtype.Date, same func(s, row store.BodyState) bool) pgtype.Date {
 	row, ok := stateRowOn(states, day)
 	if !ok {
 		return pgtype.Date{}
@@ -96,7 +112,7 @@ func runStart(states []store.BodyState, day pgtype.Date) pgtype.Date {
 		if s.StartDate.Time.After(row.StartDate.Time) {
 			continue
 		}
-		if s.State != row.State {
+		if !same(s, row) {
 			break
 		}
 		start = s.StartDate
@@ -251,7 +267,8 @@ func (o goalOutlook) forModel(day pgtype.Date) string {
 		if o.avg < o.target {
 			fix = "a lean bulk"
 		}
-		return s + fmt.Sprintf("; maintain began at the target but the average has drifted %s %s it; %s would bring it back",
+		return s + fmt.Sprintf("; maintain began at the target but the average has drifted %s %s it; %s would bring it back, "+
+			"if set_state allows it",
 			lbs(abs(o.avg-o.target)), aboveBelow(o.avg-o.target), fix)
 	case o.heldAt():
 		return s + "; maintain began at the target and the average is within normal day-to-day change of it"

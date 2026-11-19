@@ -150,7 +150,10 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 	if err != nil {
 		return "", err
 	}
-	if hasOutlook && row.State != stateMaintain && recent.days >= reviewWeighIns && o.reached() {
+	// The outlook is as of Sunday, so a state changed since then (this
+	// morning, say) isn't the one it judged.
+	sameState := hasOutlook && o.state == row.State
+	if sameState && row.State != stateMaintain && recent.days >= reviewWeighIns && o.reached() {
 		body := fmt.Sprintf("You've reached your %s target: your average weight last week was %s. Want to hold it there? "+
 			"Reply \"maintain\" and I'll set your calories to maintenance, or tell me a new target.", lbs(recent.target), lbs(recent.avg))
 		if err := q.InsertTargetReview(ctx, store.InsertTargetReviewParams{UserID: user.ID, WeekStart: week, Outcome: "reached", Body: body}); err != nil {
@@ -179,6 +182,11 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 		hasBefore: earlier.days >= reviewWeighIns && earlier.prevDays >= reviewWeighIns,
 		// Both weeks have to have run on the current targets.
 		settled: !last.LocalDate.Time.After(addDays(week, -7).Time),
+	}
+	// A week that didn't all run at the current rate can't be judged
+	// against it, so the review says nothing.
+	if rateStart(states, today).Time.After(week.Time) {
+		r.hasLast = false
 	}
 	logged := true
 	near := true
@@ -251,14 +259,16 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 	// never switches the state itself, and a week that changed calories
 	// already says enough.
 	drifted := false
-	if hasOutlook && recent.days >= reviewWeighIns && o.drifted() && v.outcome != "changed" {
+	if sameState && recent.days >= reviewWeighIns && o.drifted() && v.outcome != "changed" {
 		noted, err := q.DriftedSince(ctx, store.DriftedSinceParams{UserID: user.ID, Since: addDays(week, -7*(driftQuietWeeks-1))})
 		if err != nil {
 			return "", err
 		}
 		if !noted {
+			// Suggest a light cut only if set_state would set one.
 			grams := int(math.Round(float64(recent.avg) * gramsPerPound / 10))
-			note := driftText(o, cutRefusal(user, today, grams) == "")
+			limit, _ := deficitLimit(int(last.Tdee+last.Adjustment), recent.avg, user.Sex.String)
+			note := driftText(o, cutRefusal(user, today, grams) == "" && limit >= -tierDeltas["light"])
 			drifted = true
 			if body == "" {
 				body = note
