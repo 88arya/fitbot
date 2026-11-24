@@ -210,6 +210,12 @@ func tenths(grams int) int {
 	return int(math.Round(float64(grams) / gramsPerPound * 10))
 }
 
+// gramsOf converts tenths of a pound back to grams, for working out targets
+// at an average weight.
+func gramsOf(t int) int {
+	return int(math.Round(float64(t) * gramsPerPound / 10))
+}
+
 // lbs shows tenths of a pound, like "182.4 lbs".
 func lbs(t int) string {
 	return decimal(float64(t)/10, 1) + " lbs"

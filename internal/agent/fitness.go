@@ -270,6 +270,9 @@ type targetOpts struct {
 	// keepEstimate keeps the last BMR, maintenance, and weight and the rate,
 	// so a review changes only the adjustment. It checks the floor itself.
 	keepEstimate bool
+	// grams is the weight to work them out at, if set, instead of the 7-day
+	// average today, so a review's text and row use the same weight.
+	grams int
 }
 
 // targetResult is a saved set of targets.
@@ -278,6 +281,10 @@ type targetResult struct {
 	change store.TargetChange
 	// text gives the targets and how they were worked out, for the reply.
 	text string
+	// limited says a cut's deficit was lowered to the safe limit, and held
+	// that a cut that isn't safe anymore was put on hold at maintenance, so
+	// a scheduled text can say so in its own words.
+	limited, held bool
 }
 
 // updateTargets works out the user's targets and saves them, starting today.
@@ -293,56 +300,35 @@ func (a *Agent) updateTargets(ctx context.Context, q *store.Queries, user store.
 		return nil, "", nil
 	}
 	delta, ok := dailyDelta(row)
-	if !ok || len(missingStats(user)) > 0 {
+	if !ok {
 		return nil, "", nil
 	}
-	last, err := q.LatestTargetChange(ctx, user.ID)
-	hasLast := err == nil
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	e, ok, err := estimate(ctx, q, user, today, o)
+	if err != nil || !ok {
 		return nil, "", err
 	}
-
-	var bmr, tdee int
-	var grams int
-	adjustment := 0
-	if hasLast {
-		adjustment = int(last.Adjustment)
-	}
-	if o.adjustment != nil {
-		adjustment = *o.adjustment
-	}
-	if o.keepEstimate && hasLast {
-		bmr, tdee, grams = int(last.Bmr), int(last.Tdee), int(last.WeightGrams)
-	} else {
-		if grams, err = currentGrams(ctx, q, user.ID, today); err != nil {
-			return nil, "", err
-		}
-		if grams == 0 {
-			return nil, "", nil
-		}
-		bmr = mifflin(float64(grams)/1000, float64(user.HeightMm.Int32)/10, currentAge(user, today), user.Sex.String)
-		tdee = nearest10(int(math.Round(float64(bmr) * activityFactors[user.Activity.String])))
-	}
+	bmr, tdee, grams, adjustment := e.bmr, e.tdee, e.grams, e.adjustment
 	weight := tenths(grams)
-	maintenance := tdee + adjustment
+	maintenance := e.maintenance()
 
 	var before targetsBefore
 	before.Day = today.Time.Format(time.DateOnly)
 	note := ""
+	limited, held := false, false
 	if delta < 0 && !o.keepEstimate {
 		if errText := cutRefusal(user, today, grams); errText != "" {
 			if o.strict {
 				return nil, errText, nil
 			}
 			note = " " + errText + " So the cut is on hold at maintenance."
-			delta = 0
+			delta, held = 0, true
 		} else if limit, why := deficitLimit(maintenance, weight, user.Sex.String); -delta > limit {
 			if o.strict {
 				return nil, fmt.Sprintf("a %s cal a day deficit isn't safe for you: %s. The most Fitbot will set is %s cal a day, %s. Ask if they want that instead.",
 					commas(-delta), why, commas(limit), rateText(-limit)), nil
 			}
 			note = fmt.Sprintf(" The deficit came down to %s cal a day because %s.", commas(limit), why)
-			delta = -limit
+			delta, limited = -limit, true
 		}
 		if note != "" {
 			if before.State, err = loadStateBefore(ctx, q, user.ID, today); err != nil {
@@ -385,7 +371,54 @@ func (a *Agent) updateTargets(ctx context.Context, q *store.Queries, user store.
 		return nil, "", err
 	}
 	before.ChangeID = change.ID
-	return &targetResult{before: before, change: change, text: targetsText(change, user) + note}, "", nil
+	return &targetResult{before: before, change: change, text: targetsText(change, user) + note, limited: limited, held: held}, "", nil
+}
+
+// targetEstimate is what targets are worked out from: the BMR, the
+// formula's maintenance, what reviews learned on top of it, and the weight.
+type targetEstimate struct {
+	bmr, tdee, adjustment, grams int
+}
+
+func (e targetEstimate) maintenance() int {
+	return e.tdee + e.adjustment
+}
+
+// estimate works out the estimate targets would use today, with o's
+// adjustment, weight, and keepEstimate. ok is false while a stat or a
+// weigh-in is missing.
+func estimate(ctx context.Context, q *store.Queries, user store.User, today pgtype.Date, o targetOpts) (targetEstimate, bool, error) {
+	if len(missingStats(user)) > 0 {
+		return targetEstimate{}, false, nil
+	}
+	last, err := q.LatestTargetChange(ctx, user.ID)
+	hasLast := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return targetEstimate{}, false, err
+	}
+	var e targetEstimate
+	if hasLast {
+		e.adjustment = int(last.Adjustment)
+	}
+	if o.adjustment != nil {
+		e.adjustment = *o.adjustment
+	}
+	if o.keepEstimate && hasLast {
+		e.bmr, e.tdee, e.grams = int(last.Bmr), int(last.Tdee), int(last.WeightGrams)
+		return e, true, nil
+	}
+	e.grams = o.grams
+	if e.grams == 0 {
+		if e.grams, err = currentGrams(ctx, q, user.ID, today); err != nil {
+			return targetEstimate{}, false, err
+		}
+	}
+	if e.grams == 0 {
+		return targetEstimate{}, false, nil
+	}
+	e.bmr = mifflin(float64(e.grams)/1000, float64(user.HeightMm.Int32)/10, currentAge(user, today), user.Sex.String)
+	e.tdee = nearest10(int(math.Round(float64(e.bmr) * activityFactors[user.Activity.String])))
+	return e, true, nil
 }
 
 // cutRefusal says why this user shouldn't cut at all, or is empty.
@@ -408,7 +441,7 @@ func currentGrams(ctx context.Context, q *store.Queries, userID int64, today pgt
 		return 0, err
 	}
 	if t.days > 0 {
-		return int(math.Round(float64(t.avg) * gramsPerPound / 10)), nil
+		return gramsOf(t.avg), nil
 	}
 	w, err := q.LastWeight(ctx, userID)
 	if errors.Is(err, pgx.ErrNoRows) {

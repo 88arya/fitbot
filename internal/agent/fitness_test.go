@@ -717,3 +717,247 @@ func TestPlanSince(t *testing.T) {
 	one(t, s, "plan", "get_plan", `{}`, "Since the plan started 28 days ago, the 7-day average went from 175 lbs to 172.5 lbs (-2.5 lbs), "+
 		"against about -3.7 lbs planned by now.")
 }
+
+// retargetWeeks logs a week at each average from week n on, at cal a day.
+func retargetWeeks(t *testing.T, s *sim.Sim, week func(int) time.Time, n int, cal int, avgs ...float64) {
+	t.Helper()
+	for i, avg := range avgs {
+		weekOf(t, s, week(n+i), avg, cal)
+	}
+}
+
+// TestRetargetWeight follows a moderate cut from 175 lbs losing on pace: the
+// weeks under 5 lbs from the weight the targets were worked out at say
+// nothing, and the week the average reaches 170 works them out again there,
+// keeping the plan, says so, and is silent again after.
+func TestRetargetWeight(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	// 175 lbs is 79,379 g: BMR 793.79 + 1,112.5 - 150 + 5 = 1,761, times
+	// 1.55 is 2,730 maintenance, less 500 is 2,230.
+	planned(t, s, `"moderate"`)
+	// 1 lb a week is the plan's pace, so every week is on track.
+	for i, avg := range []float64{175, 174, 173, 172, 171} {
+		weekOf(t, s, week(i+1), avg, 2230)
+		if got := reviewOn(t, s, week(i+2)); got != "" {
+			t.Errorf("week %d (%g lbs) review = %q", i+1, avg, got)
+		}
+	}
+	// 170 lbs is 77,111 g: BMR 771.11 + 1,112.5 - 150 + 5 = 1,739, times
+	// 1.55 is 2,695.45, rounding to 2,700 maintenance, less 500 is 2,200.
+	// Protein 170 g; fat is 0.35 * 170, just under 59.5 in floating point
+	// since 0.35 isn't exact, so 59 g; carbs get (2,200 - 680 - 531) / 4 =
+	// 247 g.
+	weekOf(t, s, week(6), 170, 2230)
+	want := "Your average weight is down 5 lbs since your targets were last worked out (175 lbs to 170 lbs), so I updated them for it: " +
+		"2,200 cal, 170 g protein, 247 g carbs, 59 g fat."
+	if got := reviewOn(t, s, week(7)); got != want {
+		t.Errorf("5 lbs down = %q\nwant %q", got, want)
+	}
+	weightRow := "[2026-10-19 | weight | 1739 | 2700 | 0 | -500 | 2200 | 77111 | your average weight went from 175 lbs to 170 lbs]"
+	rows := func() string {
+		return fmt.Sprint(s.Rows(`SELECT local_date::text, reason, bmr, tdee, adjustment, calorie_delta, calories, weight_grams, detail
+			FROM target_changes WHERE reason = 'weight'`))
+	}
+	if got := rows(); got != weightRow {
+		t.Errorf("weight rows = %s", got)
+	}
+	if got := goalRows(s, "2026-10-19"); got != "[calories | 2200 carbs | 247 fat | 59 protein | 170]" {
+		t.Errorf("Monday's goals = %s", got)
+	}
+	// 175 lbs: protein 175 g, fat 61.25 rounds to 61 g, carbs (2,230 - 700
+	// - 549) / 4 = 245 g.
+	if got := goalRows(s, "2026-10-18"); got != "[calories | 2230 carbs | 245 fat | 61 protein | 175]" {
+		t.Errorf("Sunday's goals = %s", got)
+	}
+	if got := s.Rows(`SELECT outcome, change_id IS NULL FROM target_reviews WHERE week_start = '2026-10-12'`); fmt.Sprint(got) != "[on_track | true]" {
+		t.Errorf("review = %v", got)
+	}
+	if got := reviewOn(t, s, week(7)); got != want {
+		t.Errorf("rerun = %q", got)
+	}
+	if got := rows(); got != weightRow {
+		t.Errorf("weight rows after the rerun = %s", got)
+	}
+	one(t, s, "why did my target change", "get_plan", `{}`, "Oct 19: 2,200 cal, your average weight went from 175 lbs to 170 lbs")
+
+	// 1 lb down from 170 is on track and well inside 5 lbs of it.
+	weekOf(t, s, week(7), 169, 2230)
+	if got := reviewOn(t, s, week(8)); got != "" {
+		t.Errorf("the week after = %q", got)
+	}
+	if got := s.Rows(`SELECT count(*) FROM target_changes`); fmt.Sprint(got) != "[2]" {
+		t.Errorf("target changes = %v, want the plan and the weight", got)
+	}
+}
+
+// TestRetargetWithChange checks the targets worked out again for a new
+// weight in the same text as a calorie change, which goes on top of them,
+// and that targets worked out again for a weight don't stop a review two
+// weeks off pace from changing calories the week after.
+func TestRetargetWithChange(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+
+	// Losing 2.5 lbs a week on a 1 lb plan: -15 tenths off pace both weeks
+	// is a gap of 15, 15 * 25 / 50 = 7.5 rounds to 8 steps of 50, capped at
+	// 200, raised since the loss is too fast.
+	s := sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	retargetWeeks(t, s, week, 1, 2230, 175, 172.5, 170)
+	// On top of the 2,200 worked out at 170 lbs (TestRetargetWeight):
+	// 2,700 + 200 - 500 = 2,400, carbs (2,400 - 680 - 531) / 4 = 297 g.
+	want := "Your average weight is down 5 lbs since your targets were last worked out (175 lbs to 170 lbs), so I updated them for it: " +
+		"2,200 cal, 170 g protein, 247 g carbs, 59 g fat. Your average weight changed -2.5 lbs last week and -2.5 lbs the week before, " +
+		"against -1 lbs a week planned. That's two weeks off pace, so I raised your calories by 200, from 2,200 to 2,400. New targets: " +
+		"2,400 cal, 170 g protein, 297 g carbs, 59 g fat."
+	if got := reviewOn(t, s, week(4)); got != want {
+		t.Errorf("both = %q\nwant %q", got, want)
+	}
+	if got := s.Rows(`SELECT reason, tdee, adjustment, calories, weight_grams FROM target_changes WHERE local_date = '2026-09-28' ORDER BY id`); fmt.Sprint(got) !=
+		"[weight | 2700 | 0 | 2200 | 77111 review | 2700 | 200 | 2400 | 77111]" {
+		t.Errorf("changes = %v", got)
+	}
+	if got := s.Rows(`SELECT r.outcome, c.reason FROM target_reviews r JOIN target_changes c ON c.id = r.change_id
+		WHERE r.week_start = '2026-09-21'`); fmt.Sprint(got) != "[changed | review]" {
+		t.Errorf("review = %v", got)
+	}
+	if got := goalRows(s, "2026-09-28"); got != "[calories | 2400 carbs | 297 fat | 59 protein | 170]" {
+		t.Errorf("goals = %s", got)
+	}
+
+	// On pace (-1 or -1.2 lbs a week, within 0.3 of the plan) down to
+	// 170.4, then a slow week to 170 that works the targets out again.
+	s = sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	retargetWeeks(t, s, week, 1, 2230, 175, 174, 172.8, 171.6, 170.4, 170)
+	want = "Your average weight is down 5 lbs since your targets were last worked out (175 lbs to 170 lbs), so I updated them for it: " +
+		"2,200 cal, 170 g protein, 247 g carbs, 59 g fat. Progress check: your average weight changed -0.4 lbs last week, against -1 lbs " +
+		"a week planned. One week can just be water, so no change yet. I'll look again next Monday."
+	if got := reviewOn(t, s, week(7)); got != want {
+		t.Errorf("slow week = %q\nwant %q", got, want)
+	}
+	// A second slow week, on the new 2,200: -0.2 and -0.4 against -1 are
+	// gaps of 8 and 6, 7 * 25 / 50 = 3.5 rounds to 4 steps, 200 lower. The
+	// weight row from Oct 19 falls inside the weeks compared (Oct 12 to
+	// 25); the plan itself is from Sep 7, so both weeks count. 2,700 - 200
+	// - 500 = 2,000, carbs (2,000 - 680 - 531) / 4 = 197 g.
+	weekOf(t, s, week(7), 169.8, 2200)
+	want = "Your average weight changed -0.2 lbs last week and -0.4 lbs the week before, against -1 lbs a week planned. That's two weeks " +
+		"off pace, so I lowered your calories by 200, from 2,200 to 2,000. New targets: 2,000 cal, 170 g protein, 197 g carbs, 59 g fat."
+	if got := reviewOn(t, s, week(8)); got != want {
+		t.Errorf("two slow weeks = %q\nwant %q", got, want)
+	}
+	if got := s.Rows(`SELECT reason, adjustment, calories FROM target_changes ORDER BY id`); fmt.Sprint(got) !=
+		"[plan | 0 | 2230 weight | 0 | 2200 review | -200 | 2000]" {
+		t.Errorf("changes = %v", got)
+	}
+}
+
+// TestRetargetLimited checks a cut at the most that's safe gets its deficit
+// lowered when the lighter weight lowers the limit, says so in the text,
+// and saves the lower rate.
+func TestRetargetLimited(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	s := sim.New(t, week1)
+	// 150 lbs is 68,039 g: BMR 680.39 + 1,125 - 125 + 5 = 1,685, times 1.9
+	// is 3,201.5, rounding to 3,200. The limit is the smallest of 1,000,
+	// 30% of 3,200 (960), 1% of 150 lbs a week (750), and 3,200 - 1,500
+	// (1,700): 750, so an aggressive cut's 750 is allowed, at 2,450.
+	logged(t, s, "weighed", "log_weight", `{"weight":150,"unit":null,"date":null}`)
+	logged(t, s, "stats", "set_profile", `{"height_cm":180,"age":25,"sex":"male","activity":"very_active"}`)
+	one(t, s, "cut", "set_state", stateCall("cut", `"aggressive"`), "Targets: 2,450 cal")
+	// -1.7, -1.7, and -1.6 lbs a week against -1.5 are on track.
+	for i, avg := range []float64{150, 148.3, 146.6} {
+		weekOf(t, s, week(i+1), avg, 2450)
+		if got := reviewOn(t, s, week(i+2)); got != "" {
+			t.Errorf("week %d review = %q", i+1, got)
+		}
+	}
+	// 145 lbs is 65,771 g: BMR 657.71 + 1,125 - 125 + 5 = 1,663, times 1.9
+	// is 3,159.7, rounding to 3,160. 1% of 145 lbs a week is 725 cal a day,
+	// under 948 (30%) and 1,660 (the floor), so 720 in tens: 3,160 - 720 =
+	// 2,440. Protein 145 g, fat 50.75 rounds to 51 g, carbs (2,440 - 580 -
+	// 459) / 4 = 350 g.
+	weekOf(t, s, week(4), 145, 2450)
+	want := "Your average weight is down 5 lbs since your targets were last worked out (150 lbs to 145 lbs), so I updated them for it: " +
+		"2,440 cal, 145 g protein, 350 g carbs, 51 g fat. The deficit came down to 720 cal a day, the most that's safe at your weight."
+	if got := reviewOn(t, s, week(5)); got != want {
+		t.Errorf("limited = %q\nwant %q", got, want)
+	}
+	if got := s.Rows(`SELECT start_date::text, state, tier, calorie_delta FROM body_states ORDER BY start_date DESC LIMIT 1`); fmt.Sprint(got) !=
+		"[2026-10-05 | cut | custom | -720]" {
+		t.Errorf("state = %v", got)
+	}
+	if got := s.Rows(`SELECT reason, tdee, calorie_delta, calories FROM target_changes ORDER BY id DESC LIMIT 1`); fmt.Sprint(got) != "[weight | 3160 | -720 | 2440]" {
+		t.Errorf("change = %v", got)
+	}
+	// The new rate began on Monday, so the next week ran on it all and is
+	// judged at its 720 cal a day: 720 * 7 / 3,500 is -1.4 lbs a week, and
+	// 145 to 143.6 is on track.
+	weekOf(t, s, week(5), 143.6, 2440)
+	if got := reviewOn(t, s, week(6)); got != "" {
+		t.Errorf("the week after = %q", got)
+	}
+	if got := s.Rows(`SELECT outcome FROM target_reviews WHERE week_start = '2026-10-05'`); fmt.Sprint(got) != "[on_track]" {
+		t.Errorf("outcome = %v", got)
+	}
+}
+
+// TestRetargetSkipped checks a 5 lbs move works nothing out again in a
+// paused week or a week that reached the target, and nothing is due with
+// the review turned off.
+func TestRetargetSkipped(t *testing.T) {
+	loc, _ := time.LoadLocation("America/Toronto")
+	week1 := time.Date(2026, 9, 7, 12, 0, 0, 0, loc)
+	week := func(n int) time.Time { return week1.AddDate(0, 0, 7*(n-1)) }
+	weightRows := func(s *sim.Sim) string {
+		return fmt.Sprint(s.Rows(`SELECT count(*) FROM target_changes WHERE reason = 'weight'`))
+	}
+
+	s := sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	retargetWeeks(t, s, week, 1, 2230, 175, 174, 173, 172, 171, 170)
+	if _, err := s.Pool.Exec(s.Ctx, `INSERT INTO pauses (user_id, first_date, last_date, reason) VALUES ($1, '2026-10-13', '2026-10-14', 'sick')`,
+		s.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if got := reviewOn(t, s, week(7)); got != "" {
+		t.Errorf("paused = %q", got)
+	}
+	if got := s.Rows(`SELECT outcome FROM target_reviews WHERE week_start = '2026-10-12'`); fmt.Sprint(got) != "[held]" {
+		t.Errorf("paused outcome = %v", got)
+	}
+	if got := weightRows(s); got != "[0]" {
+		t.Errorf("paused weight rows = %s", got)
+	}
+
+	s = sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	one(t, s, "target 170", "set_goals", `{"goals":[{"metric":"weight","value":170,"unit":"lbs"}]}`, "")
+	retargetWeeks(t, s, week, 1, 2230, 175, 174, 173, 172, 171, 170)
+	want := "You've reached your 170 lbs target: your average weight last week was 170 lbs. Want to hold it there? " +
+		`Reply "maintain" and I'll set your calories to maintenance, or tell me a new target.`
+	if got := reviewOn(t, s, week(7)); got != want {
+		t.Errorf("reached = %q", got)
+	}
+	if got := weightRows(s); got != "[0]" {
+		t.Errorf("reached weight rows = %s", got)
+	}
+
+	s = sim.New(t, week1)
+	planned(t, s, `"moderate"`)
+	retargetWeeks(t, s, week, 1, 2230, 175, 174, 173, 172, 171, 170)
+	logged(t, s, "off", "update_setting", `{"key":"target_review","value":"off"}`)
+	if got, _ := s.Agent.DueTexts(s.Ctx, s.UserID, time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)); strings.Contains(fmt.Sprint(got), "target_review") {
+		t.Errorf("due with the review off = %v", got)
+	}
+	if got := weightRows(s); got != "[0]" {
+		t.Errorf("weight rows with the review off = %s", got)
+	}
+}

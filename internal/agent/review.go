@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/88arya/fitbot/internal/db/store"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,9 @@ import (
 // near the target, move the maintenance estimate by a small step. Targets
 // change only in this text, so a user always hears why, and a target_reviews
 // row keeps a review to once a week however many times its text is built.
+// The review also works out the targets again once the average weight has
+// moved retargetBand from the weight they were worked out at, so maintenance
+// follows the weight and the adjustment holds only what reviews learned.
 
 const (
 	kindReview = "target_review"
@@ -37,6 +41,10 @@ const (
 	reviewMinStep      = 100
 	reviewMaxStep      = 200
 	reviewStepCalories = caloriesPerWeeklyPound / 20
+	// retargetBand is how far, in tenths of a pound, the week's average can
+	// move from the weight the targets were worked out at before the review
+	// works them out again.
+	retargetBand = 50
 )
 
 // reviewCheck is one review's numbers. Changes are in tenths of a pound.
@@ -139,6 +147,12 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 	if err != nil {
 		return "", err
 	}
+	// The newest change to the plan, leaving out targets worked out again
+	// only for a new weight.
+	plan, err := q.LatestPlanChange(ctx, user.ID)
+	if err != nil {
+		return "", err
+	}
 	sunday := addDays(week, 6)
 	recent, err := loadWeightTrend(ctx, q, user.ID, sunday)
 	if err != nil {
@@ -180,8 +194,10 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 		before:    earlier.avg - earlier.prev,
 		hasLast:   recent.days >= reviewWeighIns && recent.prevDays >= reviewWeighIns,
 		hasBefore: earlier.days >= reviewWeighIns && earlier.prevDays >= reviewWeighIns,
-		// Both weeks have to have run on the current targets.
-		settled: !last.LocalDate.Time.After(addDays(week, -7).Time),
+		// Both weeks have to have run on the current targets. Targets
+		// worked out again for a new weight keep the plan, so they don't
+		// count.
+		settled: !plan.LocalDate.Time.After(addDays(week, -7).Time),
 	}
 	// A week that didn't all run at the current rate can't be judged
 	// against it, so the review says nothing.
@@ -210,6 +226,23 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 	}
 	r.logged, r.near = logged, near
 
+	// The numbers above judge the targets the weeks ran on. With the average
+	// far enough from the weight those were worked out at, they're worked
+	// out again at it, keeping what reviews learned, and anything the review
+	// changes goes on top of them.
+	tested := int(last.Calories)
+	retarget := ""
+	if from := tenths(int(last.WeightGrams)); retargetDue(recent.days, recent.avg, from) {
+		detail := fmt.Sprintf("your average weight went from %s to %s", lbs(from), lbs(recent.avg))
+		res, _, err := a.updateTargets(ctx, q, user, today, targetOpts{reason: "weight", detail: detail, grams: gramsOf(recent.avg)})
+		if err != nil {
+			return "", err
+		}
+		if res != nil {
+			retarget, last = retargetText(from, recent.avg, res), res.change
+		}
+	}
+
 	v := r.judge()
 	moved := fmt.Sprintf("Your average weight changed %s last week and %s the week before, against %s a week planned",
 		signedLbs(r.last), signedLbs(r.before), signedLbs(r.planned))
@@ -224,7 +257,7 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 			body = fmt.Sprintf("%s. I need calories logged at least %d days a week to tell if your target is off, so no change yet.", moved, reviewLogged)
 		} else {
 			body = fmt.Sprintf("%s. Your calories averaged %s against a %s target, so the target wasn't really tested. No change yet.",
-				moved, commas(average), commas(int(last.Calories)))
+				moved, commas(average), commas(tested))
 		}
 	case "changed":
 		step := v.step
@@ -266,9 +299,8 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 		}
 		if !noted {
 			// Suggest a light cut only if set_state would set one.
-			grams := int(math.Round(float64(recent.avg) * gramsPerPound / 10))
 			limit, _ := deficitLimit(int(last.Tdee+last.Adjustment), recent.avg, user.Sex.String)
-			note := driftText(o, cutRefusal(user, today, grams) == "" && limit >= -tierDeltas["light"])
+			note := driftText(o, cutRefusal(user, today, gramsOf(recent.avg)) == "" && limit >= -tierDeltas["light"])
 			drifted = true
 			if body == "" {
 				body = note
@@ -277,11 +309,43 @@ func (a *Agent) runReview(ctx context.Context, q *store.Queries, user store.User
 			}
 		}
 	}
+	if retarget != "" {
+		body = strings.TrimSpace(retarget + " " + body)
+	}
 	if err := q.InsertTargetReview(ctx, store.InsertTargetReviewParams{UserID: user.ID, WeekStart: week, Outcome: v.outcome, Body: body,
 		ChangeID: changeID, Drifted: drifted}); err != nil {
 		return "", err
 	}
 	return body, nil
+}
+
+// retargetDue reports whether a week with days weighed and an average of avg
+// has moved far enough, either way, from from, the weight the targets were
+// worked out at, to work them out again. Weights are in tenths of a pound.
+func retargetDue(days, avg, from int) bool {
+	return days >= reviewWeighIns && abs(avg-from) >= retargetBand
+}
+
+// retargetText says the targets were worked out again for a new average
+// weight, like "Your average weight is down 5 lbs since your targets were
+// last worked out (175 lbs to 170 lbs), so I updated them for it: 2,200 cal,
+// 170 g protein, 247 g carbs, 59 g fat.", and why a cut moved if the new
+// weight made it unsafe.
+func retargetText(from, to int, res *targetResult) string {
+	dir := "down"
+	if to > from {
+		dir = "up"
+	}
+	s := fmt.Sprintf("Your average weight is %s %s since your targets were last worked out (%s to %s), so I updated them for it: %s.",
+		dir, lbs(abs(to-from)), lbs(from), lbs(to), targetLine(res.change))
+	switch {
+	case res.held:
+		s += ` At this weight a cut isn't safe anymore, so your calories are at maintenance. Reply "maintain" to make it official, ` +
+			"or tell me a new target."
+	case res.limited:
+		s += fmt.Sprintf(" The deficit came down to %s cal a day, the most that's safe at your weight.", commas(int(-res.change.CalorieDelta)))
+	}
+	return s
 }
 
 // driftText is the note for a maintain that drifted from its target, like

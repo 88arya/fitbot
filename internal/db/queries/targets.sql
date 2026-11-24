@@ -8,6 +8,11 @@ RETURNING *;
 -- name: LatestTargetChange :one
 SELECT * FROM target_changes WHERE user_id = @user_id ORDER BY id DESC LIMIT 1;
 
+-- name: LatestPlanChange :one
+-- The newest change that wasn't only for a new weight, for whether the plan
+-- stayed the same over the weeks a review compares.
+SELECT * FROM target_changes WHERE user_id = @user_id AND reason <> 'weight' ORDER BY id DESC LIMIT 1;
+
 -- name: RecentTargetChanges :many
 -- The newest changes, newest first, to explain why targets moved.
 SELECT * FROM target_changes WHERE user_id = @user_id ORDER BY id DESC LIMIT @count;

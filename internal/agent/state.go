@@ -324,6 +324,8 @@ func (a *Agent) stateSection(ctx context.Context, user store.User) (string, erro
 		"doctor. Tier manual means the user sets their own goals: never suggest or change a calorie goal for them unless they " +
 		"ask; if they ask for worked-out targets, tier auto leaves manual (enough on maintain; a cut or bulk then needs a " +
 		"pace). Answer \"am I on track\", \"how much should I have lost\", \"when will I reach my goal weight\", and \"why " +
-		"did my target change\" from get_plan, and \"how much is left\" or \"how much for dinner\" from get_day.\n")
+		"did my target change\" from get_plan, and \"how much is left\" or \"how much for dinner\" from get_day. On Mondays code " +
+		"also works out the targets again when the 7-day average has moved 5 lbs since they were last worked out, and says so " +
+		"in the review text.\n")
 	return b.String(), nil
 }

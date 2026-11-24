@@ -172,6 +172,37 @@ func (q *Queries) InsertTargetReview(ctx context.Context, arg InsertTargetReview
 	return err
 }
 
+const latestPlanChange = `-- name: LatestPlanChange :one
+SELECT id, user_id, local_date, reason, detail, state, tier, calorie_delta, bmr, tdee, adjustment, calories, protein, carbs, fat, weight_grams, created_at FROM target_changes WHERE user_id = $1 AND reason <> 'weight' ORDER BY id DESC LIMIT 1
+`
+
+// The newest change that wasn't only for a new weight, for whether the plan
+// stayed the same over the weeks a review compares.
+func (q *Queries) LatestPlanChange(ctx context.Context, userID int64) (TargetChange, error) {
+	row := q.db.QueryRow(ctx, latestPlanChange, userID)
+	var i TargetChange
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.LocalDate,
+		&i.Reason,
+		&i.Detail,
+		&i.State,
+		&i.Tier,
+		&i.CalorieDelta,
+		&i.Bmr,
+		&i.Tdee,
+		&i.Adjustment,
+		&i.Calories,
+		&i.Protein,
+		&i.Carbs,
+		&i.Fat,
+		&i.WeightGrams,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const latestTargetChange = `-- name: LatestTargetChange :one
 SELECT id, user_id, local_date, reason, detail, state, tier, calorie_delta, bmr, tdee, adjustment, calories, protein, carbs, fat, weight_grams, created_at FROM target_changes WHERE user_id = $1 ORDER BY id DESC LIMIT 1
 `

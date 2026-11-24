@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"github.com/88arya/fitbot/internal/db/store"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -139,5 +140,54 @@ func TestReviewJudge(t *testing.T) {
 	r.near = false
 	if v := r.judge(); v.outcome != "held" {
 		t.Errorf("calories off target = %+v", v)
+	}
+}
+
+// TestRetargetDue checks targets are worked out again from 5 lbs either way,
+// not at 4.9, and only with enough weigh-ins.
+func TestRetargetDue(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		days, avg, was int
+		want           bool
+	}{
+		{"down 4.9 lbs", 3, 1701, 1750, false},
+		{"down 5 lbs", 3, 1700, 1750, true},
+		{"up 4.9 lbs", 3, 1799, 1750, false},
+		{"up 5 lbs", 3, 1800, 1750, true},
+		{"down 8 lbs", 7, 1670, 1750, true},
+		{"too few weigh-ins", 2, 1700, 1750, false},
+	} {
+		if got := retargetDue(c.days, c.avg, c.was); got != c.want {
+			t.Errorf("%s: due = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestRetargetText checks the wording for a loss, a gain, a deficit lowered
+// to the safe limit, and a cut put on hold.
+func TestRetargetText(t *testing.T) {
+	change := store.TargetChange{CalorieDelta: -500, Calories: 2200, Protein: 170, Carbs: 247, Fat: 59}
+	if got, want := retargetText(1750, 1700, &targetResult{change: change}), "Your average weight is down 5 lbs since your targets "+
+		"were last worked out (175 lbs to 170 lbs), so I updated them for it: 2,200 cal, 170 g protein, 247 g carbs, 59 g fat."; got != want {
+		t.Errorf("down = %q", got)
+	}
+	bulk := store.TargetChange{CalorieDelta: 250, Calories: 3010, Protein: 140, Carbs: 413, Fat: 61}
+	if got, want := retargetText(1700, 1755, &targetResult{change: bulk}), "Your average weight is up 5.5 lbs since your targets "+
+		"were last worked out (170 lbs to 175.5 lbs), so I updated them for it: 3,010 cal, 140 g protein, 413 g carbs, 61 g fat."; got != want {
+		t.Errorf("up = %q", got)
+	}
+	change.CalorieDelta = -420
+	if got, want := retargetText(1350, 1300, &targetResult{change: change, limited: true}), "Your average weight is down 5 lbs since "+
+		"your targets were last worked out (135 lbs to 130 lbs), so I updated them for it: 2,200 cal, 170 g protein, 247 g carbs, 59 g fat. "+
+		"The deficit came down to 420 cal a day, the most that's safe at your weight."; got != want {
+		t.Errorf("limited = %q", got)
+	}
+	change.CalorieDelta = 0
+	if got, want := retargetText(1300, 1250, &targetResult{change: change, held: true}), "Your average weight is down 5 lbs since "+
+		"your targets were last worked out (130 lbs to 125 lbs), so I updated them for it: 2,200 cal, 170 g protein, 247 g carbs, 59 g fat. "+
+		`At this weight a cut isn't safe anymore, so your calories are at maintenance. Reply "maintain" to make it official, or tell me `+
+		"a new target."; got != want {
+		t.Errorf("held = %q", got)
 	}
 }
