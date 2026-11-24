@@ -12,7 +12,7 @@ import (
 )
 
 const bodyStateHistory = `-- name: BodyStateHistory :many
-SELECT id, user_id, state, start_date, created_at, updated_at, tier, calorie_delta, protein_g, fat_g FROM body_states WHERE user_id = $1 ORDER BY start_date
+SELECT id, user_id, state, start_date, created_at, updated_at, tier, calorie_delta, protein_g, fat_g, target_date FROM body_states WHERE user_id = $1 ORDER BY start_date
 `
 
 // Every state row, oldest first, so a range of days can each be judged by
@@ -37,6 +37,7 @@ func (q *Queries) BodyStateHistory(ctx context.Context, userID int64) ([]BodySta
 			&i.CalorieDelta,
 			&i.ProteinG,
 			&i.FatG,
+			&i.TargetDate,
 		); err != nil {
 			return nil, err
 		}
@@ -49,7 +50,7 @@ func (q *Queries) BodyStateHistory(ctx context.Context, userID int64) ([]BodySta
 }
 
 const bodyStateOnDay = `-- name: BodyStateOnDay :one
-SELECT id, user_id, state, start_date, created_at, updated_at, tier, calorie_delta, protein_g, fat_g FROM body_states WHERE user_id = $1 AND start_date = $2
+SELECT id, user_id, state, start_date, created_at, updated_at, tier, calorie_delta, protein_g, fat_g, target_date FROM body_states WHERE user_id = $1 AND start_date = $2
 `
 
 type BodyStateOnDayParams struct {
@@ -72,6 +73,7 @@ func (q *Queries) BodyStateOnDay(ctx context.Context, arg BodyStateOnDayParams) 
 		&i.CalorieDelta,
 		&i.ProteinG,
 		&i.FatG,
+		&i.TargetDate,
 	)
 	return i, err
 }
@@ -91,11 +93,12 @@ func (q *Queries) DeleteBodyState(ctx context.Context, arg DeleteBodyStateParams
 }
 
 const setBodyState = `-- name: SetBodyState :exec
-INSERT INTO body_states (user_id, state, start_date, tier, calorie_delta, protein_g, fat_g)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO body_states (user_id, state, start_date, tier, calorie_delta, protein_g, fat_g, target_date)
+VALUES ($1, $2, $3, $4, $5, $6, $7,
+    $8)
 ON CONFLICT (user_id, start_date) DO UPDATE
 SET state = EXCLUDED.state, tier = EXCLUDED.tier, calorie_delta = EXCLUDED.calorie_delta,
-    protein_g = EXCLUDED.protein_g, fat_g = EXCLUDED.fat_g, updated_at = now()
+    protein_g = EXCLUDED.protein_g, fat_g = EXCLUDED.fat_g, target_date = EXCLUDED.target_date, updated_at = now()
 `
 
 type SetBodyStateParams struct {
@@ -106,6 +109,7 @@ type SetBodyStateParams struct {
 	CalorieDelta pgtype.Int4 `json:"calorie_delta"`
 	ProteinG     pgtype.Int4 `json:"protein_g"`
 	FatG         pgtype.Int4 `json:"fat_g"`
+	TargetDate   pgtype.Date `json:"target_date"`
 }
 
 func (q *Queries) SetBodyState(ctx context.Context, arg SetBodyStateParams) error {
@@ -117,6 +121,7 @@ func (q *Queries) SetBodyState(ctx context.Context, arg SetBodyStateParams) erro
 		arg.CalorieDelta,
 		arg.ProteinG,
 		arg.FatG,
+		arg.TargetDate,
 	)
 	return err
 }

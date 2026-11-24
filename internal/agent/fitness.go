@@ -222,6 +222,9 @@ type stateBefore struct {
 	Delta   *int32  `json:"delta,omitempty"`
 	Protein *int32  `json:"protein,omitempty"`
 	Fat     *int32  `json:"fat,omitempty"`
+	// Date is the target date, YYYY-MM-DD; undo records from before it
+	// decode as none.
+	Date *string `json:"date,omitempty"`
 }
 
 // targetsBefore is what reverses a change to the state or targets: rows on
@@ -247,6 +250,22 @@ func optInt(n pgtype.Int4) *int32 {
 	return &n.Int32
 }
 
+func optDate(d pgtype.Date) *string {
+	if !d.Valid {
+		return nil
+	}
+	s := d.Time.Format(time.DateOnly)
+	return &s
+}
+
+// dateOf is optDate's reverse, for a date undo saved.
+func dateOf(s *string) (pgtype.Date, error) {
+	if s == nil {
+		return pgtype.Date{}, nil
+	}
+	return parseDay(*s)
+}
+
 func loadStateBefore(ctx context.Context, q *store.Queries, userID int64, day pgtype.Date) (*stateBefore, error) {
 	old, err := q.BodyStateOnDay(ctx, store.BodyStateOnDayParams{UserID: userID, StartDate: day})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -256,7 +275,7 @@ func loadStateBefore(ctx context.Context, q *store.Queries, userID int64, day pg
 		return nil, err
 	}
 	return &stateBefore{Existed: true, State: old.State, Tier: optText(old.Tier), Delta: optInt(old.CalorieDelta),
-		Protein: optInt(old.ProteinG), Fat: optInt(old.FatG)}, nil
+		Protein: optInt(old.ProteinG), Fat: optInt(old.FatG), Date: optDate(old.TargetDate)}, nil
 }
 
 // targetOpts says how to work out new targets.
@@ -479,7 +498,7 @@ func setTargetGoal(ctx context.Context, q *store.Queries, userID int64, metric s
 
 func saveStateRow(ctx context.Context, q *store.Queries, row store.BodyState, today pgtype.Date) error {
 	return q.SetBodyState(ctx, store.SetBodyStateParams{UserID: row.UserID, State: row.State, StartDate: today, Tier: row.Tier,
-		CalorieDelta: row.CalorieDelta, ProteinG: row.ProteinG, FatG: row.FatG})
+		CalorieDelta: row.CalorieDelta, ProteinG: row.ProteinG, FatG: row.FatG, TargetDate: row.TargetDate})
 }
 
 // targetLine is the targets alone, like "2,230 cal, 175 g protein, 240 g
@@ -521,8 +540,12 @@ func (a *Agent) restoreTargets(ctx context.Context, q *store.Queries, userID int
 	}
 	if s := t.State; s != nil {
 		if s.Existed {
+			var date pgtype.Date
+			if date, err = dateOf(s.Date); err != nil {
+				return err
+			}
 			err = q.SetBodyState(ctx, store.SetBodyStateParams{UserID: userID, State: s.State, StartDate: day, Tier: text(s.Tier),
-				CalorieDelta: int4(s.Delta), ProteinG: int4(s.Protein), FatG: int4(s.Fat)})
+				CalorieDelta: int4(s.Delta), ProteinG: int4(s.Protein), FatG: int4(s.Fat), TargetDate: date})
 		} else {
 			err = q.DeleteBodyState(ctx, store.DeleteBodyStateParams{UserID: userID, StartDate: day})
 		}
@@ -574,9 +597,17 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 	if !ok {
 		return "State " + row.State + ", waiting on a rate.", nil
 	}
+	t, err := loadWeightTrend(ctx, q, user.ID, today)
+	if err != nil {
+		return "", err
+	}
+	aim := ""
+	if row.TargetDate.Valid {
+		aim = aimText(t.target, t.hasTarget, row.TargetDate, today)
+	}
 	last, err := q.LatestTargetChange(ctx, user.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Sprintf("Plan: %s, no targets yet; still needed: %s.", planName(row.State, row.Tier),
+		return fmt.Sprintf("Plan: %s%s, no targets yet; still needed: %s.", planName(row.State, row.Tier), aim,
 			strings.Join(append(missingStats(user), "a weigh-in"), ", ")), nil
 	}
 	if err != nil {
@@ -590,15 +621,12 @@ func (a *Agent) planStatus(ctx context.Context, q *store.Queries, user store.Use
 	if began.Time.Before(since.Time) {
 		fmt.Fprintf(&b, " (the %s began %s)", row.State, shortDate(began))
 	}
+	b.WriteString(aim)
 	fmt.Fprintf(&b, ", %s a day from maintenance, %s. %s", signed(delta), rateText(delta), targetsText(last, user))
 	fmt.Fprintf(&b, " Maintenance estimate: %s cal. The target is the same every day, training or rest.", commas(int(last.Tdee+last.Adjustment)))
 
 	first, err := q.FirstTargetChangeSince(ctx, store.FirstTargetChangeSinceParams{UserID: user.ID, Day: began})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
-	}
-	t, err := loadWeightTrend(ctx, q, user.ID, today)
-	if err != nil {
 		return "", err
 	}
 	if first.ID != 0 && t.days > 0 {
@@ -815,6 +843,8 @@ func (a *Agent) planGoals(ctx context.Context, c *call, user store.User, today p
 				}
 				row.CalorieDelta = pgtype.Int4{Int32: int32(delta), Valid: true}
 				row.Tier = pgtype.Text{String: tierCustom, Valid: true}
+				// The rate is the user's now, not one worked out from a date.
+				row.TargetDate = pgtype.Date{}
 			}
 			touched = true
 			saved = append(saved, "calories "+commas(v))

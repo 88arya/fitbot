@@ -10,7 +10,10 @@ import (
 )
 
 func TestGoalOutlook(t *testing.T) {
-	day := pgtype.Date{Time: time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC), Valid: true}
+	date := func(y int, m time.Month, d int) pgtype.Date {
+		return pgtype.Date{Time: time.Date(y, m, d, 0, 0, 0, 0, time.UTC), Valid: true}
+	}
+	day := date(2026, 11, 10)
 	for _, c := range []struct {
 		name    string
 		o       goalOutlook
@@ -108,6 +111,64 @@ func TestGoalOutlook(t *testing.T) {
 			name:  "pace too slow to give a date",
 			o:     goalOutlook{state: stateCut, avg: 2400, target: 1700, actual: -1, hasActual: true},
 			model: "pace of -0.1 lbs a week doesn't get there within 2 years",
+		},
+		{
+			// -44 tenths at 500 cal a day is 30.8 days either way.
+			name: "preset dated from its daily change",
+			o:    goalOutlook{state: stateCut, avg: 1744, target: 1700, planned: -10, plannedDelta: -500, hasPlan: true},
+			user: "At your planned 1 lbs a week, you'd reach 170 lbs around Dec 11.",
+		},
+		{
+			// 44 * 350 / 357 is 43.1 days, Dec 23; the rounded 0.7 lbs a week
+			// would say 44, Dec 24.
+			name:  "odd daily change",
+			o:     goalOutlook{state: stateCut, avg: 1744, target: 1700, planned: -7, plannedDelta: -357, hasPlan: true},
+			user:  "At your planned 0.7 lbs a week, you'd reach 170 lbs around Dec 23.",
+			model: "at the planned -0.7 lbs a week, reached around Dec 23 (about 6 weeks); no pace yet",
+		},
+		{
+			// The pace, 0.6 lbs a week, is 51.3 days: Dec 31.
+			name: "on time for the date",
+			o: goalOutlook{state: stateCut, avg: 1744, target: 1700, planned: -7, plannedDelta: -357, hasPlan: true, actual: -6, hasActual: true,
+				byDate: date(2026, 12, 22)},
+			user: "At your planned 0.7 lbs a week, you'd reach 170 lbs around Dec 23; at your pace the last 2 weeks (0.6 lbs a week), " +
+				"around Dec 31, 9 days after your Dec 22 date.",
+			model: "reached around Dec 23 (about 6 weeks), on time for the Dec 22 date; at the last 2 weeks' pace of -0.6 lbs a week, " +
+				"around Dec 31 (about 7 weeks), 9 days after the Dec 22 date.",
+		},
+		{
+			name:  "before the date",
+			o:     goalOutlook{state: stateCut, avg: 1744, target: 1700, planned: -7, plannedDelta: -357, hasPlan: true, byDate: date(2027, 1, 4)},
+			user:  "At your planned 0.7 lbs a week, you'd reach 170 lbs around Dec 23, 12 days before your Jan 4, 2027 date.",
+			model: "reached around Dec 23 (about 6 weeks), 12 days before the Jan 4, 2027 date;",
+		},
+		{
+			name:  "after the date",
+			o:     goalOutlook{state: stateCut, avg: 1744, target: 1700, actual: -6, hasActual: true, byDate: date(2026, 12, 18)},
+			user:  "At your pace the last 2 weeks (0.6 lbs a week), you'd reach 170 lbs around Dec 31, 13 days after your Dec 18 date.",
+			model: "around Dec 31 (about 7 weeks), 13 days after the Dec 18 date.",
+		},
+		{
+			name: "date passed",
+			o: goalOutlook{state: stateCut, avg: 1744, target: 1700, planned: -7, plannedDelta: -357, hasPlan: true, actual: -6, hasActual: true,
+				byDate: date(2026, 11, 5)},
+			user: "Your Nov 5 date for 170 lbs has passed. At your planned 0.7 lbs a week, you'd reach 170 lbs around Dec 23; at your pace " +
+				"the last 2 weeks (0.6 lbs a week), around Dec 31.",
+			model: "around Dec 31 (about 7 weeks); the user aimed to reach it by Nov 5, which has passed; offer a new date (set_state by_date) " +
+				"or a pace. Give these dates",
+		},
+		{
+			name:  "date passed with nothing else to say",
+			o:     goalOutlook{state: stateCut, avg: 1744, target: 1700, byDate: date(2026, 11, 5)},
+			user:  "Your Nov 5 date for 170 lbs has passed.",
+			model: "no pace yet, it needs a weigh-in 2 weeks ago; the user aimed to reach it by Nov 5, which has passed",
+		},
+		{
+			name:    "reached past the date",
+			o:       goalOutlook{state: stateCut, avg: 1698, target: 1700, start: 1800, hasStart: true, byDate: date(2026, 11, 5)},
+			reached: true,
+			user:    "You've reached your 170 lbs target.",
+			model:   "reached. Suggest maintain",
 		},
 	} {
 		if got := c.o.reached(); got != c.reached {

@@ -33,6 +33,8 @@ type BodyState struct {
 	CalorieDelta pgtype.Int4        `json:"calorie_delta"`
 	ProteinG     pgtype.Int4        `json:"protein_g"`
 	FatG         pgtype.Int4        `json:"fat_g"`
+	// The day the user wants to reach their target weight by, when set_state worked the rate out from it; NULL otherwise.
+	TargetDate pgtype.Date `json:"target_date"`
 }
 
 type Delivery struct {

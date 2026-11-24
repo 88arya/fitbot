@@ -108,6 +108,10 @@ var tools = []tool{
 					"description": "A custom pace the user named, like 1.5 for 1.5 lbs a week, positive either way. null otherwise."},
 				"rate_unit": map[string]any{"type": []string{"string", "null"}, "enum": []any{"lbs", "kg", nil},
 					"description": "weekly_rate's unit; null for lbs."},
+				"by_date": map[string]any{"type": []string{"string", "null"},
+					"description": "A date the user wants to reach their target weight by, YYYY-MM-DD. Code works out the daily rate " +
+						"from it. Needs a target weight (set_goals, the same reply is fine) and a weigh-in. A month alone means its 1st. " +
+						"null otherwise."},
 			}),
 		},
 		run: handle((*Agent).setState),

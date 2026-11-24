@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/88arya/fitbot/internal/db/store"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -31,6 +33,11 @@ const (
 	maintenanceLogged = 10
 	// caloriesPerPound is the calories in a pound of body weight.
 	caloriesPerPound = 3500
+	// minDateDays and maxDateDays bound how far out a target date can be,
+	// and minDateDelta is the smallest daily change a date can plan.
+	minDateDays  = 14
+	maxDateDays  = maxOutlookDays
+	minDateDelta = 50
 )
 
 type stateArgs struct {
@@ -41,6 +48,9 @@ type stateArgs struct {
 	DailyCalories *float64 `json:"daily_calories"`
 	WeeklyRate    *float64 `json:"weekly_rate"`
 	RateUnit      *string  `json:"rate_unit"`
+	// ByDate is a date to reach the target weight by, YYYY-MM-DD, which code
+	// works the rate out from.
+	ByDate *string `json:"by_date"`
 }
 
 // stateRate works out the tier and daily change a call asks for, keeping the
@@ -119,12 +129,30 @@ func (a *Agent) setState(ctx context.Context, c *call, args stateArgs) (string, 
 		return "", err
 	}
 	old, hasOld := stateRowOn(states, today)
-	tier, delta, errText := stateRate(args, old, hasOld)
+	var tier pgtype.Text
+	var delta pgtype.Int4
+	var dp datePlan
+	errText := ""
+	if args.ByDate != nil {
+		switch {
+		case args.Tier != nil || args.DailyCalories != nil || args.WeeklyRate != nil:
+			errText = "give by_date, a tier, or a custom rate, not more than one"
+		case args.State == stateMaintain:
+			errText = "maintain has no rate"
+		default:
+			if dp, errText, err = planByDate(ctx, c.q, user, today, args.State, *args.ByDate); err != nil {
+				return "", err
+			}
+			tier, delta = pgtype.Text{String: tierCustom, Valid: true}, pgtype.Int4{Int32: int32(dp.delta), Valid: true}
+		}
+	} else {
+		tier, delta, errText = stateRate(args, old, hasOld)
+	}
 	if errText != "" {
 		return "error: " + errText, nil
 	}
-	if hasOld && old.State == args.State && old.Tier == tier && old.CalorieDelta == delta {
-		return "the state is already " + planName(args.State, tier), nil
+	if hasOld && old.State == args.State && old.Tier == tier && old.CalorieDelta == delta && old.TargetDate == dp.date {
+		return "the state is already " + planName(args.State, tier) + dp.aim(today), nil
 	}
 	// A change made earlier today is replaced, so undo puts it back;
 	// otherwise undo removes today's row.
@@ -132,11 +160,14 @@ func (a *Agent) setState(ctx context.Context, c *call, args stateArgs) (string, 
 	if err != nil {
 		return "", err
 	}
-	row := store.BodyState{UserID: c.userID, State: args.State, Tier: tier, CalorieDelta: delta, ProteinG: old.ProteinG, FatG: old.FatG}
+	// Only a date given now goes on the row; any other change clears it.
+	row := store.BodyState{UserID: c.userID, State: args.State, Tier: tier, CalorieDelta: delta, ProteinG: old.ProteinG, FatG: old.FatG,
+		TargetDate: dp.date}
 	if err := saveStateRow(ctx, c.q, row, today); err != nil {
 		return "", err
 	}
-	result := "saved, starting today: state " + planName(args.State, tier) + ". Calories are on goal " + calorieRule(args.State) + "."
+	result := "saved, starting today: state " + planName(args.State, tier) + dp.detail(today) + ". Calories are on goal " +
+		calorieRule(args.State) + "."
 	targets := &targetsBefore{Day: today.Time.Format(time.DateOnly), State: before}
 	if tier.String != tierManual {
 		res, errText, err := a.updateTargets(ctx, c.q, user, today, targetOpts{reason: "plan", strict: true,
@@ -154,6 +185,145 @@ func (a *Agent) setState(ctx context.Context, c *call, args stateArgs) (string, 
 	}
 	c.undo = &undoRecord{Op: undoRestoreState, Desc: "setting the state to " + planName(args.State, tier), Day: today.Time.Format(time.DateOnly), Targets: targets}
 	return result, nil
+}
+
+// datePlan is a rate worked out from a date to reach the target weight by.
+// Weights are in tenths of a pound.
+type datePlan struct {
+	date pgtype.Date
+	// target is the target weight, and weight the 7-day average, or the
+	// latest weigh-in without one this week if averaged is false.
+	target, weight int
+	averaged       bool
+	// days is how far out date is, and delta the signed daily change.
+	days, delta int
+}
+
+// aim is the date a plan aims for, like ", aiming for 165 lbs by Jan 20,
+// 2027", or empty with no date.
+func (p datePlan) aim(today pgtype.Date) string {
+	if !p.date.Valid {
+		return ""
+	}
+	return aimText(p.target, true, p.date, today)
+}
+
+// detail is aim with how the rate was worked out, like ", aiming for 165
+// lbs by Jan 20, 2027: 10 lbs to go from your 175 lbs average in 98 days,
+// 357 cal a day".
+func (p datePlan) detail(today pgtype.Date) string {
+	if !p.date.Valid {
+		return ""
+	}
+	from := "your " + lbs(p.weight) + " average"
+	if !p.averaged {
+		from = "your latest weigh-in of " + lbs(p.weight)
+	}
+	return fmt.Sprintf("%s: %s to go from %s in %s, %s cal a day", p.aim(today), lbs(abs(p.target-p.weight)), from,
+		plural(p.days, "day"), commas(abs(p.delta)))
+}
+
+// aimText says what a target date aims for, like ", aiming for 165 lbs by
+// Jan 20, 2027", with a target weight of target if hasTarget.
+func aimText(target int, hasTarget bool, date, today pgtype.Date) string {
+	if !hasTarget {
+		return ", aiming for a target weight by " + etaDate(date, today) + " (no target weight is set now)"
+	}
+	return ", aiming for " + lbs(target) + " by " + etaDate(date, today)
+}
+
+// planByDate works out the daily change that takes a cut or bulk from the
+// current weight to the target weight in force by the day s, or says why
+// not. It checks the safety limits set_state would, so a refusal can offer
+// the earliest safe date instead of a rate.
+func planByDate(ctx context.Context, q *store.Queries, user store.User, today pgtype.Date, state, s string) (datePlan, string, error) {
+	var p datePlan
+	t, err := time.Parse(time.DateOnly, strings.TrimSpace(s))
+	if err != nil {
+		return datePlan{}, "by_date must be a date, YYYY-MM-DD", nil
+	}
+	date := pgtype.Date{Time: t, Valid: true}
+	p.days = daysBetween(today, date)
+	if p.days < minDateDays || p.days > maxDateDays {
+		return datePlan{}, fmt.Sprintf("by_date must be from %s to %s", etaDate(addDays(today, minDateDays), today),
+			etaDate(addDays(today, maxDateDays), today)), nil
+	}
+	w, err := loadWeightTrend(ctx, q, user.ID, today)
+	if err != nil {
+		return datePlan{}, "", err
+	}
+	if !w.hasTarget {
+		return datePlan{}, "by_date needs a target weight; save it with set_goals first, in the same reply is fine", nil
+	}
+	p.target = w.target
+	p.weight, p.averaged = w.avg, w.days > 0
+	if !p.averaged {
+		last, err := q.LastWeight(ctx, user.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return datePlan{}, "by_date needs a weigh-in; ask what they weigh now and log it with log_weight first", nil
+		}
+		if err != nil {
+			return datePlan{}, "", err
+		}
+		p.weight = tenths(int(last.Grams))
+	}
+	weight := "the " + lbs(p.weight) + " average"
+	if !p.averaged {
+		weight = "the latest weigh-in of " + lbs(p.weight)
+	}
+	need := p.target - p.weight
+	if need == 0 {
+		return datePlan{}, fmt.Sprintf("%s is already at the %s target; suggest maintain to hold it, or a new target", weight, lbs(p.target)), nil
+	}
+	if (need > 0) != (state == stateBulk) {
+		other := stateBulk
+		if state == stateBulk {
+			other = stateCut
+		}
+		return datePlan{}, fmt.Sprintf("the %s target is %s %s, so a %s moves away from it; ask whether they mean a %s or a different target",
+			lbs(p.target), aboveBelow(need), weight, state, other), nil
+	}
+	// The calories in the whole change: a tenth of a pound is
+	// caloriesPerPound/10.
+	total := abs(need) * caloriesPerPound / 10
+	size := int(math.Round(float64(total) / float64(p.days)))
+	reach := fmt.Sprintf("reaching %s by %s", lbs(p.target), etaDate(date, today))
+	if size < minDateDelta {
+		return datePlan{}, fmt.Sprintf("%s is only %s cal a day, too little to plan; suggest maintain or a sooner date", reach, commas(size)), nil
+	}
+	limit, why := maxDailyDelta, "7,000 cal a week is the most Fitbot will set"
+	if state == stateCut {
+		e, ok, err := estimate(ctx, q, user, today, targetOpts{})
+		if err != nil {
+			return datePlan{}, "", err
+		}
+		// Without every stat the targets wait, and only the cap applies
+		// until they can be worked out.
+		if ok {
+			if errText := cutRefusal(user, today, e.grams); errText != "" {
+				return datePlan{}, errText, nil
+			}
+			limit, why = deficitLimit(e.maintenance(), tenths(e.grams), user.Sex.String)
+		}
+	}
+	if size > limit {
+		out := fmt.Sprintf("%s takes %s cal a day, but the most Fitbot will set for you is %s cal a day (%s).", reach, commas(size), commas(limit), why)
+		if limit < minDateDelta {
+			return datePlan{}, out + " No date works; suggest maintain.", nil
+		}
+		earliest := (total + limit - 1) / limit
+		if earliest > maxDateDays {
+			return datePlan{}, out + fmt.Sprintf(" At %s cal a day it would take more than 2 years; suggest a nearer target weight first.",
+				commas(limit)), nil
+		}
+		return datePlan{}, out + fmt.Sprintf(" At %s cal a day they'd reach it around %s; ask if they want that date instead.", commas(limit),
+			etaDate(addDays(today, earliest), today)), nil
+	}
+	p.date, p.delta = date, size
+	if state == stateCut {
+		p.delta = -size
+	}
+	return p, "", nil
 }
 
 // stateOn is the state in force on day: the last to start by then, or the
@@ -315,9 +485,10 @@ func (a *Agent) stateSection(ctx context.Context, user store.User) (string, erro
 		"Use these as given to answer whether they're on track.\n" +
 		"The state is the user's overall objective, and code works out their calorie and macro targets from it and saves them as " +
 		"goals, so never work out a target yourself. Call set_state when the user clearly asks to change state or rate: tier for " +
-		"a named pace, daily_calories or weekly_rate for their own. A tentative message like \"I think my loss has stalled\" or " +
-		"\"maybe I should bulk\" isn't a change, so answer from get_plan or ask first. Something temporary, like a vacation or " +
-		"a sick week, never changes the state. Reply to a change with the targets and how they were worked out from the tool " +
+		"a named pace, daily_calories or weekly_rate for their own. For \"get to 175 by March\", save the target with set_goals if " +
+		"it's new, then set_state with by_date; never work out the rate yourself. Say the date back. A tentative message like " +
+		"\"I think my loss has stalled\" or \"maybe I should bulk\" isn't a change, so answer from get_plan or ask first. " +
+		"Something temporary, like a vacation or a sick week, never changes the state. Reply to a change with the targets and how they were worked out from the tool " +
 		"result; historical logs are kept and \"undo\" reverts it. If a tool refuses a rate as unsafe, explain why and offer the " +
 		"alternative it gives. Height, age, sex, and activity are saved with set_profile, and targets follow. If the user " +
 		"mentions pregnancy, an eating disorder, or a medical condition, don't change their targets and suggest they ask a " +

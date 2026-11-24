@@ -184,6 +184,11 @@ func (a *Agent) setGoals(ctx context.Context, c *call, args goalsArgs) (string, 
 		return "", err
 	}
 	today := a.localDate(user)
+	current, err := c.q.GoalsOn(ctx, store.GoalsOnParams{UserID: c.userID, Day: today})
+	if err != nil {
+		return "", err
+	}
+	oldTarget := goalsByMetric(current)["weight"].Value
 	changes, plan, errText, err := a.planGoals(ctx, c, user, today, changes)
 	if err != nil {
 		return "", err
@@ -223,7 +228,42 @@ func (a *Agent) setGoals(ctx context.Context, c *call, args goalsArgs) (string, 
 	if plan != nil && plan.text != "" {
 		result += ". " + plan.text
 	}
+	note, err := retargetNote(ctx, c.q, c.userID, today, oldTarget, changes)
+	if err != nil {
+		return "", err
+	}
+	if note != "" {
+		result = strings.TrimSuffix(result, ".") + ". " + note
+	}
 	return result, nil
+}
+
+// retargetNote says a rate worked out from a date was for the old target
+// weight when changes give a new one, so the model can plan it again.
+func retargetNote(ctx context.Context, q *store.Queries, userID int64, today pgtype.Date, old pgtype.Int4, changes []goalChange) (string, error) {
+	var target pgtype.Int4
+	for _, ch := range changes {
+		if ch.m.name == "weight" {
+			target = ch.value
+		}
+	}
+	if !target.Valid || target == old {
+		return "", nil
+	}
+	states, err := q.BodyStateHistory(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	row, ok := stateRowOn(states, today)
+	if !ok || !row.TargetDate.Valid || isManual(row) || row.State == stateMaintain {
+		return "", nil
+	}
+	planned := "by " + etaDate(row.TargetDate, today)
+	if old.Valid {
+		planned = "for " + lbs(tenths(int(old.Int32))) + " " + planned
+	}
+	return fmt.Sprintf("The %s was planned %s; call set_state with by_date again to plan for the new target.",
+		planName(row.State, row.Tier), planned), nil
 }
 
 // canonicalGoal converts value in unit to m's canonical unit and checks it

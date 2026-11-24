@@ -42,6 +42,12 @@ type goalOutlook struct {
 	// outlookWeeks weeks, if hasActual.
 	planned, actual    int
 	hasPlan, hasActual bool
+	// plannedDelta is the plan's daily change, which dates the planned rate
+	// exactly where planned is rounded to a tenth of a pound a week; 0 dates
+	// it from planned.
+	plannedDelta int
+	// byDate is the day the user aims to reach the target by, if set.
+	byDate pgtype.Date
 	// start is the weight when the state began, if hasStart, which tells a
 	// target passed from one set on the wrong side, and a maintain that
 	// began at the target from one that began away from it.
@@ -70,6 +76,7 @@ func loadOutlook(ctx context.Context, q *store.Queries, userID int64, day pgtype
 	}
 	if delta, ok := dailyDelta(row); ok && !isManual(row) {
 		o.planned, o.hasPlan = weeklyTenths(delta), true
+		o.plannedDelta, o.byDate = delta, row.TargetDate
 	}
 	before, err := loadWeightTrend(ctx, q, userID, addDays(day, -7*outlookWeeks))
 	if err != nil {
@@ -189,11 +196,58 @@ func (o goalOutlook) eta(rate int, day pgtype.Date) (pgtype.Date, bool) {
 	if rate == 0 || need == 0 || (need > 0) != (rate > 0) {
 		return pgtype.Date{}, false
 	}
-	days := int(math.Round(float64(need) / float64(rate) * 7))
-	if days > maxOutlookDays {
+	return etaIn(float64(need)/float64(rate)*7, day)
+}
+
+// plannedETA is eta at the planned rate, worked out from the daily change
+// when there is one, so an odd custom rate like a date's doesn't drift by
+// rounding to a tenth of a pound a week. For the presets the two agree. A
+// change too small to round to a tenth a week gets no date, as before.
+func (o goalOutlook) plannedETA(day pgtype.Date) (pgtype.Date, bool) {
+	if o.plannedDelta == 0 || o.planned == 0 {
+		return o.eta(o.planned, day)
+	}
+	need := o.target - o.avg
+	if need == 0 || (need > 0) != (o.plannedDelta > 0) {
 		return pgtype.Date{}, false
 	}
-	return addDays(day, max(days, 1)), true
+	return etaIn(float64(need)*caloriesPerPound/10/float64(o.plannedDelta), day)
+}
+
+// etaIn is the day days from day, at least the next, and whether that's
+// within maxOutlookDays.
+func etaIn(days float64, day pgtype.Date) (pgtype.Date, bool) {
+	n := int(math.Round(days))
+	if n > maxOutlookDays {
+		return pgtype.Date{}, false
+	}
+	return addDays(day, max(n, 1)), true
+}
+
+// datePassed reports whether the user's target date is before day.
+func (o goalOutlook) datePassed(day pgtype.Date) bool {
+	return o.byDate.Valid && o.byDate.Time.Before(day.Time)
+}
+
+// dateGap compares a date the target is reached on with the user's target
+// date, like ", 12 days after the Jan 20 date", in whose words ("the" or
+// "your"). Within a day is on time, which is empty unless onTime. It is
+// empty with no date or one that has passed.
+func (o goalOutlook) dateGap(d, day pgtype.Date, whose string, onTime bool) string {
+	if !o.byDate.Valid || o.datePassed(day) {
+		return ""
+	}
+	date := whose + " " + etaDate(o.byDate, day) + " date"
+	switch n := daysBetween(o.byDate, d); {
+	case abs(n) <= 1 && onTime:
+		return ", on time for " + date
+	case abs(n) <= 1:
+		return ""
+	case n > 0:
+		return fmt.Sprintf(", %s after %s", plural(n, "day"), date)
+	default:
+		return fmt.Sprintf(", %s before %s", plural(-n, "day"), date)
+	}
 }
 
 // etaDate shows a date, with the year when it isn't day's.
@@ -220,8 +274,9 @@ func paceText(rate int) string {
 
 // forUser is the outlook for a text, like "At your planned 1 lbs a week,
 // you'd reach 170 lbs around Dec 16; at your pace the last 2 weeks (0.6 lbs
-// a week), around Jan 6." It is empty when there's nothing to add to the
-// distance the weight line already shows.
+// a week), around Jan 6." With a target date, a date that misses it says by
+// how much, and once it has passed the line starts by saying so. It is empty
+// when there's nothing to add to the distance the weight line already shows.
 func (o goalOutlook) forUser(day pgtype.Date) string {
 	target := lbs(o.target)
 	switch {
@@ -236,26 +291,32 @@ func (o goalOutlook) forUser(day pgtype.Date) string {
 	}
 	var parts []string
 	if o.hasPlan {
-		if d, ok := o.eta(o.planned, day); ok {
-			parts = append(parts, fmt.Sprintf("at your planned %s, you'd reach %s around %s", paceText(o.planned), target, etaDate(d, day)))
+		if d, ok := o.plannedETA(day); ok {
+			parts = append(parts, fmt.Sprintf("at your planned %s, you'd reach %s around %s%s", paceText(o.planned), target, etaDate(d, day),
+				o.dateGap(d, day, "your", false)))
 		}
 	}
 	if o.hasActual {
 		d, ok := o.eta(o.actual, day)
 		switch {
 		case ok && len(parts) > 0:
-			parts = append(parts, fmt.Sprintf("at your pace the last %d weeks (%s), around %s", outlookWeeks, paceText(o.actual), etaDate(d, day)))
+			parts = append(parts, fmt.Sprintf("at your pace the last %d weeks (%s), around %s%s", outlookWeeks, paceText(o.actual), etaDate(d, day),
+				o.dateGap(d, day, "your", true)))
 		case ok:
-			parts = append(parts, fmt.Sprintf("at your pace the last %d weeks (%s), you'd reach %s around %s", outlookWeeks,
-				paceText(o.actual), target, etaDate(d, day)))
+			parts = append(parts, fmt.Sprintf("at your pace the last %d weeks (%s), you'd reach %s around %s%s", outlookWeeks,
+				paceText(o.actual), target, etaDate(d, day), o.dateGap(d, day, "your", true)))
 		case o.actual == 0 || (o.target-o.avg > 0) != (o.actual > 0):
 			parts = append(parts, fmt.Sprintf("the last %d weeks moved %s a week, not toward it yet", outlookWeeks, signedLbs(o.actual)))
 		}
 	}
-	if len(parts) == 0 {
-		return ""
+	passed := ""
+	if o.datePassed(day) {
+		passed = fmt.Sprintf("Your %s date for %s has passed.", etaDate(o.byDate, day), target)
 	}
-	return upperFirst(strings.Join(parts, "; ")) + "."
+	if len(parts) == 0 {
+		return passed
+	}
+	return strings.TrimSpace(passed + " " + upperFirst(strings.Join(parts, "; ")) + ".")
 }
 
 // forModel is the outlook for a tool result or the prompt.
@@ -285,16 +346,17 @@ func (o goalOutlook) forModel(day pgtype.Date) string {
 			"they passed it", aboveBelow(o.avg-o.target), o.state)
 	}
 	if o.hasPlan {
-		if d, ok := o.eta(o.planned, day); ok {
-			s += fmt.Sprintf("; at the planned %s a week, reached around %s (%s)", signedLbs(o.planned), etaDate(d, day), weeksText(d, day))
+		if d, ok := o.plannedETA(day); ok {
+			s += fmt.Sprintf("; at the planned %s a week, reached around %s (%s)%s", signedLbs(o.planned), etaDate(d, day), weeksText(d, day),
+				o.dateGap(d, day, "the", true))
 		} else {
 			s += fmt.Sprintf("; the planned %s a week takes more than 2 years", signedLbs(o.planned))
 		}
 	}
 	if o.hasActual {
 		if d, ok := o.eta(o.actual, day); ok {
-			s += fmt.Sprintf("; at the last %d weeks' pace of %s a week, around %s (%s)", outlookWeeks, signedLbs(o.actual), etaDate(d, day),
-				weeksText(d, day))
+			s += fmt.Sprintf("; at the last %d weeks' pace of %s a week, around %s (%s)%s", outlookWeeks, signedLbs(o.actual), etaDate(d, day),
+				weeksText(d, day), o.dateGap(d, day, "the", true))
 		} else if o.actual == 0 || (o.target-o.avg > 0) != (o.actual > 0) {
 			s += fmt.Sprintf("; the last %d weeks' pace of %s a week isn't moving toward it", outlookWeeks, signedLbs(o.actual))
 		} else {
@@ -302,6 +364,9 @@ func (o goalOutlook) forModel(day pgtype.Date) string {
 		}
 	} else {
 		s += fmt.Sprintf("; no pace yet, it needs a weigh-in %d weeks ago", outlookWeeks)
+	}
+	if o.datePassed(day) {
+		s += fmt.Sprintf("; the user aimed to reach it by %s, which has passed; offer a new date (set_state by_date) or a pace", etaDate(o.byDate, day))
 	}
 	return s + ". Give these dates as given; never work one out yourself"
 }
