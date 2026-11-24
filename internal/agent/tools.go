@@ -471,6 +471,12 @@ func init() {
 	}
 }
 
+// ToolSpecs returns the tools the model is offered, as a new slice, for the
+// eval harness outside the package.
+func ToolSpecs() []llm.Tool {
+	return append([]llm.Tool(nil), toolSpecs...)
+}
+
 // errRejected rolls back a call whose handler refused its arguments.
 var errRejected = errors.New("tool call rejected")
 

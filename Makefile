@@ -1,4 +1,4 @@
-.PHONY: run build test lint generate db-up up down tunnel tf-plan tf-apply
+.PHONY: run build test eval lint generate db-up up down tunnel tf-plan tf-apply
 
 run:
 	go run ./cmd/fitbot
@@ -8,6 +8,11 @@ build:
 
 test:
 	go test ./...
+
+# Scores tool calls against real models; needs DATABASE_URL,
+# EVAL_OPENAI_API_KEY, and EVAL_MODELS (see internal/eval/eval_test.go).
+eval:
+	go test ./internal/eval -run TestEvalLive -count=1 -timeout 60m -v
 
 lint:
 	test -z "$$(gofmt -l .)" || (gofmt -l . && exit 1)
